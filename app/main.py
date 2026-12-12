@@ -8,11 +8,11 @@ import time
 from contextlib import asynccontextmanager, closing
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, gemini, tts, updater
+from . import config, db, gemini, scenarios, tts, updater
 
 STATIC_DIR = config.APP_DIR / "app" / "static"
 MAX_AUDIO_BYTES = 15 * 1024 * 1024  # ~7 min of 16 kHz WAV; Gemini inline limit is 20 MB
@@ -49,7 +49,7 @@ def status():
         "configured": bool(s["gemini_api_key"]),
         "model": s["model"],
         "tts_engine": s["tts_engine"],
-        "tts": tts.status(s["voice_de"]),
+        "tts": tts.status(_voice_names(s)),
         "update_configured": bool(s["github_repo"]),
     }
 
@@ -98,12 +98,85 @@ def models():
         raise HTTPException(400, gemini._friendly(exc))
 
 
+def _voice_names(s: dict) -> dict:
+    return {"de": s["voice_de"], "en": s["voice_en"]}
+
+
 # ---- conversation ----------------------------------------------------------
 
-@app.post("/api/session/new")
-def session_new():
+@app.get("/api/scenarios")
+def scenario_list():
     with conn() as c:
-        return {"session_id": db.new_session(c)}
+        last = db.last_scenario(c)
+    return {"scenarios": scenarios.public_list(), "last": last}
+
+
+class SessionIn(BaseModel):
+    scenario_id: str = "free"
+    opening: bool = True
+
+
+def _record_usage(c, session_id, usage, s) -> float:
+    cost = usage.cost(float(s["price_input_per_m"]), float(s["price_output_per_m"]))
+    db.add_usage(c, session_id, usage.model, usage.input_tokens, usage.output_tokens, cost)
+    return cost
+
+
+@app.post("/api/session/new")
+def session_new(body: SessionIn | None = None):
+    body = body or SessionIn()
+    scenario = scenarios.get(body.scenario_id)
+    s = config.load_settings()
+    with conn() as c:
+        sid = db.new_session(c, scenario["id"])
+        out = {"session_id": sid, "scenario": {k: scenario[k] for k in ("id", "emoji", "title", "level", "goal")},
+               "opening": None, "error": None}
+        if body.opening and s["gemini_api_key"]:
+            try:
+                client = client_factory(s["gemini_api_key"])
+                result, usage = gemini.run_turn(client, s["model"], scenario, [], opening=True)
+                _record_usage(c, sid, usage, s)
+                db.add_turn(c, sid, "opening", "", result.german_reply, 0.0, result.model_dump_json())
+                out["opening"] = {"german_reply": result.german_reply, "reply_english": result.reply_english}
+            except gemini.GeminiError as exc:
+                out["error"] = str(exc)
+        out["totals"] = db.usage_summary(c, sid)
+    return out
+
+
+def _load_turn_context(c, session_id: int):
+    session = db.get_session(c, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found. Start a new conversation.")
+    return session, scenarios.get(session["scenario_id"]), db.recent_turns(c, session_id)
+
+
+def _save_turn(c, session, audio_bytes, text, audio_seconds, result, usage, s) -> dict:
+    sid = session["id"]
+    cost = _record_usage(c, sid, usage, s)
+    kind = "voice" if audio_bytes else "text"
+    user_text = result.transcript if audio_bytes else (text.strip() or result.transcript)
+    db.add_turn(c, sid, kind, user_text, result.german_reply,
+                audio_seconds if audio_bytes else 0.0, result.model_dump_json())
+    goal_just_completed = result.goal_status == "completed" and not session["goal_completed"] \
+        and session["scenario_id"] != "free"
+    if goal_just_completed:
+        db.mark_goal_completed(c, sid)
+    return {
+        "result": result.model_dump(),
+        "user_text": user_text,
+        "goal_just_completed": goal_just_completed,
+        "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+                  "cost_usd": round(cost, 6)},
+        "totals": db.usage_summary(c, sid),
+    }
+
+
+async def _read_audio(audio: UploadFile | None) -> bytes | None:
+    data = await audio.read() if audio else None
+    if data and len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(413, "Recording too long. Keep turns under a few minutes.")
+    return data
 
 
 @app.post("/api/turn")
@@ -113,33 +186,72 @@ async def turn(
     audio_seconds: float = Form(0.0),
     audio: UploadFile | None = File(None),
 ):
-    audio_bytes = await audio.read() if audio else None
-    if audio_bytes and len(audio_bytes) > MAX_AUDIO_BYTES:
-        raise HTTPException(413, "Recording too long. Keep turns under a few minutes.")
+    audio_bytes = await _read_audio(audio)
     s = config.load_settings()
     with conn() as c:
-        if not db.session_exists(c, session_id):
-            raise HTTPException(404, "Session not found. Start a new conversation.")
-        history = db.recent_turns(c, session_id)
+        session, scenario, history = _load_turn_context(c, session_id)
         try:
             client = client_factory(s["gemini_api_key"])
-            result, usage = gemini.run_turn(client, s["model"], history, audio=audio_bytes, text=text)
+            result, usage = gemini.run_turn(client, s["model"], scenario, history, audio=audio_bytes, text=text)
         except gemini.GeminiError as exc:
             raise HTTPException(400, str(exc))
-        cost = usage.cost(float(s["price_input_per_m"]), float(s["price_output_per_m"]))
-        db.add_usage(c, session_id, usage.model, usage.input_tokens, usage.output_tokens, cost)
-        kind = "voice" if audio_bytes else "text"
-        user_text = result.transcript if audio_bytes else (text.strip() or result.transcript)
-        db.add_turn(c, session_id, kind, user_text, result.german_reply,
-                    audio_seconds if audio_bytes else 0.0, result.model_dump_json())
-        summary = db.usage_summary(c, session_id)
-    return {
-        "result": result.model_dump(),
-        "user_text": user_text,
-        "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
-                  "cost_usd": round(cost, 6)},
-        "totals": summary,
-    }
+        return _save_turn(c, session, audio_bytes, text, audio_seconds, result, usage, s)
+
+
+def _sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/api/turn/stream")
+async def turn_stream(
+    session_id: int = Form(...),
+    text: str = Form(""),
+    audio_seconds: float = Form(0.0),
+    audio: UploadFile | None = File(None),
+):
+    """Server-sent events: 'reply' (speak now), then 'done' (full result) or 'error'."""
+    audio_bytes = await _read_audio(audio)
+    s = config.load_settings()
+    with conn() as c:
+        _load_turn_context(c, session_id)  # 404 before streaming starts
+
+    def events():
+        with conn() as c:
+            session, scenario, history = _load_turn_context(c, session_id)
+            try:
+                client = client_factory(s["gemini_api_key"])
+                for item in gemini.stream_turn(client, s["model"], scenario, history, audio=audio_bytes, text=text):
+                    if item[0] == "reply":
+                        yield _sse("reply", item[1])
+                    else:
+                        _, result, usage = item
+                        yield _sse("done", _save_turn(c, session, audio_bytes, text, audio_seconds, result, usage, s))
+            except gemini.GeminiError as exc:
+                yield _sse("error", {"detail": str(exc)})
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+class HintIn(BaseModel):
+    session_id: int
+    level: int = 1
+
+
+@app.post("/api/hint")
+def hint(body: HintIn):
+    level = max(1, min(4, body.level))
+    s = config.load_settings()
+    with conn() as c:
+        session, scenario, history = _load_turn_context(c, body.session_id)
+        try:
+            client = client_factory(s["gemini_api_key"])
+            result, usage = gemini.run_hint(client, s["model"], scenario, history, level)
+        except gemini.GeminiError as exc:
+            raise HTTPException(400, str(exc))
+        _record_usage(c, session["id"], usage, s)
+        db.add_hint(c, session["id"])
+        return {"level": level, "hint": result.model_dump(), "totals": db.usage_summary(c, session["id"])}
 
 
 @app.get("/api/usage")
@@ -153,6 +265,7 @@ def usage(session_id: int | None = None):
 class TTSIn(BaseModel):
     text: str
     slow: bool = False
+    lang: str = "de"
 
 
 @app.post("/api/tts")
@@ -160,8 +273,9 @@ def speak(body: TTSIn):
     s = config.load_settings()
     if not body.text.strip():
         raise HTTPException(400, "Empty text")
+    voice = s["voice_en"] if body.lang == "en" else s["voice_de"]
     try:
-        wav = tts.synthesize(body.text, s["voice_de"], length_scale=1.35 if body.slow else 1.0)
+        wav = tts.synthesize(body.text, voice, length_scale=1.35 if body.slow else 1.0)
     except Exception as exc:
         raise HTTPException(503, f"Piper unavailable: {exc}")
     return Response(content=wav, media_type="audio/wav")
@@ -170,12 +284,12 @@ def speak(body: TTSIn):
 @app.post("/api/voice/download")
 def voice_download():
     s = config.load_settings()
-    return tts.start_download(s["voice_de"])
+    return tts.start_download(list(_voice_names(s).values()))
 
 
 @app.get("/api/voice/status")
 def voice_status():
-    return tts.status(config.load_settings()["voice_de"])
+    return tts.status(_voice_names(config.load_settings()))
 
 
 # ---- updates --------------------------------------------------------------

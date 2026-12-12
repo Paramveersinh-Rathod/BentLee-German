@@ -29,6 +29,7 @@ DEFAULTS: dict = {
     "price_output_per_m": 3.75,
     "tts_engine": "piper",  # "piper" or "browser"
     "voice_de": "de_DE-thorsten-medium",
+    "voice_en": "en_US-lessac-medium",
     "github_repo": "",  # e.g. "owner/german-voice-tutor"
     "github_token": "",  # only needed for a private repo
 }

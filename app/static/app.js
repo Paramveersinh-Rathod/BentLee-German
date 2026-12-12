@@ -2,7 +2,10 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const state = { sessionId: null, status: null, recording: null, busy: false, update: null };
+const state = {
+  sessionId: null, scenario: null, status: null, scenarios: [], lastScenario: 'free',
+  recording: null, busy: false, update: null, hintLevel: 0, inSession: false,
+};
 
 // ---------- helpers ----------
 async function api(path, options = {}) {
@@ -30,14 +33,14 @@ function el(tag, cls, text) {
 }
 const money = (v) => '$' + (v || 0).toFixed(4);
 function scrollDown() { const c = $('chat'); c.scrollTop = c.scrollHeight; }
-function store(key, value) { try { sessionStorage.setItem(key, value); } catch (_) {} }
-function recall(key) { try { return sessionStorage.getItem(key); } catch (_) { return null; } }
+function add(node) { $('chat').appendChild(node); scrollDown(); return node; }
 
 // ---------- startup ----------
 async function init() {
   await refreshStatus();
-  state.sessionId = Number(recall('gt_session')) || null;
-  if (!state.sessionId) await newSession(false);
+  const data = await api('/api/scenarios');
+  state.scenarios = data.scenarios; state.lastScenario = data.last;
+  renderStartScreen();
   updateCost();
   if (state.status.update_configured) checkUpdate(false);
 }
@@ -48,17 +51,70 @@ async function refreshStatus() {
   $('setup-banner').classList.toggle('hidden', state.status.configured);
 }
 
-async function newSession(clear = true) {
-  const { session_id } = await postJSON('/api/session/new');
-  state.sessionId = session_id; store('gt_session', String(session_id));
-  if (clear) {
-    $('chat').innerHTML = '';
-    $('chat').appendChild(emptyState);
-    emptyState.classList.remove('hidden');
-    updateCost();
+function scenarioById(id) { return state.scenarios.find((s) => s.id === id) || state.scenarios[0]; }
+
+function renderStartScreen() {
+  const last = scenarioById(state.lastScenario);
+  $('start-sub').textContent = `${last.emoji} ${last.title}`;
+  const grid = $('scenario-grid'); grid.innerHTML = '';
+  for (const s of state.scenarios) {
+    const card = el('button', 'card');
+    card.appendChild(el('span', 't', `${s.emoji} ${s.title}`));
+    card.appendChild(el('span', 'g', s.goal));
+    card.appendChild(el('span', 'lv', s.level));
+    card.onclick = () => startScenario(s.id);
+    grid.appendChild(card);
   }
 }
-const emptyState = $('empty');
+
+function showStart() {
+  stopSpeaking();
+  state.inSession = false; state.sessionId = null;
+  $('start').classList.remove('hidden');
+  $('chat').classList.add('hidden');
+  $('goal-bar').classList.add('hidden');
+  renderStartScreen();
+}
+
+// ---------- sessions ----------
+async function startScenario(id) {
+  if (!state.status.configured) { openSettings(); return; }
+  const sc = scenarioById(id);
+  state.scenario = sc; state.lastScenario = sc.id; state.hintLevel = 0; state.inSession = true;
+  updateHintButton();
+  $('start').classList.add('hidden');
+  $('chat').classList.remove('hidden'); $('chat').innerHTML = '';
+  setGoal(sc, 'not_started');
+  const pending = add(el('div', 'msg tutor pending', '…'));
+  try {
+    const data = await postJSON('/api/session/new', { scenario_id: sc.id });
+    state.sessionId = data.session_id;
+    pending.remove();
+    if (data.opening) {
+      const t = renderTutor(data.opening.german_reply);
+      finishTutor(t, { german_reply: data.opening.german_reply, reply_english: data.opening.reply_english, english_help: '' });
+      speakNow([{ text: data.opening.german_reply, lang: 'de' }]);
+    } else if (data.error) {
+      add(el('div', 'msg error', data.error));
+    }
+    updateCost(data.totals);
+  } catch (e) {
+    pending.remove(); add(el('div', 'msg error', 'Could not start: ' + e.message));
+  }
+}
+
+function setGoal(sc, status) {
+  $('goal-bar').classList.remove('hidden');
+  $('goal-emoji').textContent = sc.emoji;
+  $('goal-title').textContent = sc.title;
+  $('goal-desc').textContent = 'Goal: ' + sc.goal;
+  const chip = $('goal-chip');
+  chip.classList.toggle('hidden', sc.id === 'free');
+  chip.className = 'chip' + (sc.id === 'free' ? ' hidden' : '');
+  if (status === 'completed') { chip.textContent = '✓ Goal reached'; chip.classList.add('done'); }
+  else if (status === 'in_progress') { chip.textContent = 'In progress'; chip.classList.add('progress'); }
+  else chip.textContent = 'Not started';
+}
 
 async function updateCost(totals) {
   try {
@@ -73,6 +129,8 @@ async function updateCost(totals) {
 async function startRecording() {
   if (state.recording || state.busy) return;
   if (!state.status.configured) { openSettings(); return; }
+  if (!state.inSession) { await startScenario(state.lastScenario); return; }
+  stopSpeaking();
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -106,8 +164,7 @@ async function stopRecording() {
   $('btn-mic').classList.remove('recording');
   $('btn-mic').setAttribute('aria-label', 'Start recording');
   if (seconds < 0.5) { $('mic-state').textContent = 'Too short. Hold a bit longer.'; return; }
-  const samples = downsample(merge(rec.chunks), rate, 16000);
-  const wav = encodeWav(samples, 16000);
+  const wav = encodeWav(downsample(merge(rec.chunks), rate, 16000), 16000);
   const form = new FormData();
   form.append('session_id', state.sessionId);
   form.append('audio_seconds', seconds.toFixed(2));
@@ -146,36 +203,84 @@ function encodeWav(samples, rate) {
   return buffer;
 }
 
-// ---------- conversation ----------
+// ---------- conversation (streamed) ----------
 async function sendTurn(form, placeholder) {
-  emptyState.classList.add('hidden');
   state.busy = true; $('btn-mic').classList.add('busy');
   $('mic-state').textContent = 'Thinking…';
-  const pendingUser = el('div', 'msg user pending', placeholder);
-  $('chat').appendChild(pendingUser); scrollDown();
+  const pendingUser = add(el('div', 'msg user pending', placeholder));
+  let userEl = null, tutorEl = null;
   try {
-    const data = await api('/api/turn', { method: 'POST', body: form });
-    pendingUser.remove();
-    renderTurn(data, form.has('audio'));
-    updateCost(data.totals);
-    speak(data.result.german_reply);
-    $('mic-state').textContent = 'Tap to talk';
+    const res = await fetch('/api/turn/stream', { method: 'POST', body: form });
+    if (!res.ok) {
+      let msg = res.statusText;
+      try { msg = (await res.json()).detail || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    await readSSE(res, (event, data) => {
+      if (event === 'reply') {
+        pendingUser.remove();
+        userEl = add(renderUserPlain(data.transcript, form.has('audio')));
+        tutorEl = renderTutor(data.german_reply);
+        speakNow([{ text: data.german_reply, lang: 'de' }]);
+      } else if (event === 'done') {
+        finishTurn(userEl, tutorEl, data, form.has('audio'));
+      } else if (event === 'error') {
+        throw new Error(data.detail);
+      }
+    });
+    state.hintLevel = 0; updateHintButton();
   } catch (e) {
     pendingUser.remove();
-    const err = el('div', 'msg error', e.message); $('chat').appendChild(err); scrollDown();
-    $('mic-state').textContent = 'Tap to talk';
+    add(el('div', 'msg error', e.message));
   } finally {
     state.busy = false; $('btn-mic').classList.remove('busy');
+    $('mic-state').textContent = 'Tap to talk, or hold Space';
   }
 }
 
-function renderTurn(data, wasVoice) {
-  const r = data.result, chat = $('chat');
+async function readSSE(res, onEvent) {
+  const reader = res.body.getReader(), decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf('\n\n')) >= 0) {
+      const block = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+      let event = 'message', data = '';
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      onEvent(event, data ? JSON.parse(data) : null);
+    }
+  }
+}
+
+function renderUserPlain(text, wasVoice) {
   const user = el('div', 'msg user');
   user.appendChild(el('span', 'kind', wasVoice ? 'You said' : 'You wrote'));
-  user.appendChild(document.createTextNode(data.user_text || '(nothing heard)'));
-  chat.appendChild(user);
+  user.appendChild(document.createTextNode(text || '(nothing heard)'));
+  return user;
+}
 
+function finishTurn(userEl, tutorEl, data, wasVoice) {
+  const r = data.result;
+  if (!userEl) userEl = add(renderUserPlain(data.user_text, wasVoice));
+  if (!tutorEl) tutorEl = renderTutor(r.german_reply);
+
+  // Highlight English parts of what I said.
+  if (r.segments && r.segments.some((s) => s.lang === 'en')) {
+    userEl.innerHTML = '';
+    userEl.appendChild(el('span', 'kind', wasVoice ? 'You said' : 'You wrote'));
+    r.segments.forEach((seg, i) => {
+      if (i) userEl.appendChild(document.createTextNode(' '));
+      userEl.appendChild(seg.lang === 'en' ? el('span', 'en-part', seg.text) : document.createTextNode(seg.text));
+    });
+  }
+
+  const after = [];
   if (r.corrections && r.corrections.length) {
     const box = el('div', 'corrections');
     for (const c of r.corrections) {
@@ -186,53 +291,163 @@ function renderTurn(data, wasVoice) {
       fix.appendChild(el('span', 'why', c.explanation));
       box.appendChild(fix);
     }
-    chat.appendChild(box);
-  } else if (data.user_text) {
-    chat.appendChild(el('div', 'good-job', '✓ Sounds good'));
+    after.push(box);
+  } else if (data.user_text && r.english_use === 'none') {
+    after.push(el('div', 'good-job', '✓ Sounds good'));
   }
+  if (r.new_words && r.new_words.length) {
+    const words = el('div', 'words');
+    for (const w of r.new_words) {
+      const chip = el('span', 'word');
+      chip.appendChild(document.createTextNode(w.english + ' → '));
+      chip.appendChild(el('b', '', w.german));
+      chip.title = 'Click to hear it';
+      chip.onclick = () => speakNow([{ text: w.german, lang: 'de' }]);
+      words.appendChild(chip);
+    }
+    after.push(words);
+  }
+  let anchor = userEl;
+  for (const node of after) { anchor.after(node); anchor = node; }
 
-  const tutor = el('div', 'msg tutor');
-  tutor.appendChild(el('div', 'de', r.german_reply));
-  const en = el('div', 'en hidden', r.reply_english);
-  tutor.appendChild(en);
-  if (r.english_help) tutor.appendChild(el('div', 'help', '💡 ' + r.english_help));
-  const tools = el('div', 'tools');
-  const bPlay = el('button', '', '🔊 Play'); bPlay.onclick = () => speak(r.german_reply);
-  const bSlow = el('button', '', '🐢 Slower'); bSlow.onclick = () => speak(r.german_reply, true);
-  const bEn = el('button', '', 'Show English');
-  bEn.onclick = () => { en.classList.toggle('hidden'); bEn.textContent = en.classList.contains('hidden') ? 'Show English' : 'Hide English'; };
-  tools.append(bPlay, bSlow, bEn);
-  tutor.appendChild(tools);
-  chat.appendChild(tutor);
+  finishTutor(tutorEl, r);
+  if (r.english_help) enqueue(helpPieces(r.english_help));
+
+  if (state.scenario) {
+    setGoal(state.scenario, r.goal_status);
+    if (data.goal_just_completed) {
+      add(el('div', 'msg system', '🎉 Goal reached! Keep chatting, or tap "New chat" for another scenario.'));
+    }
+  }
+  updateCost(data.totals);
   scrollDown();
 }
 
-// ---------- speech output ----------
-let currentAudio = null;
-async function speak(text, slow = false) {
-  if (!text) return;
-  if (currentAudio) { currentAudio.pause(); currentAudio = null; }
-  window.speechSynthesis && speechSynthesis.cancel();
+function renderTutor(german) {
+  const tutor = el('div', 'msg tutor');
+  tutor.appendChild(el('div', 'de', german));
+  return add(tutor);
+}
+
+function finishTutor(tutor, r) {
+  const en = el('div', 'en hidden', r.reply_english || '');
+  tutor.appendChild(en);
+  if (r.english_help) {
+    const help = el('div', 'help');
+    help.appendChild(document.createTextNode('💡 '));
+    for (const p of helpPieces(r.english_help)) {
+      help.appendChild(p.lang === 'de' ? el('b', '', p.text) : document.createTextNode(p.text));
+    }
+    tutor.appendChild(help);
+  }
+  const tools = el('div', 'tools');
+  const bPlay = el('button', '', '🔊 Play'); bPlay.onclick = () => speakNow([{ text: r.german_reply, lang: 'de' }]);
+  const bSlow = el('button', '', '🐢 Slower'); bSlow.onclick = () => speakNow([{ text: r.german_reply, lang: 'de', slow: true }]);
+  const bEn = el('button', '', 'Show English');
+  bEn.onclick = () => { en.classList.toggle('hidden'); bEn.textContent = en.classList.contains('hidden') ? 'Show English' : 'Hide English'; };
+  tools.append(bPlay, bSlow, bEn);
+  if (r.english_help) {
+    const bHelp = el('button', '', '🔊 Help'); bHelp.onclick = () => speakNow(helpPieces(r.english_help));
+    tools.append(bHelp);
+  }
+  tutor.appendChild(tools);
+}
+
+// Split "You can say «Das ist teuer.»" into English and German pieces.
+function helpPieces(text) {
+  const pieces = [], re = /«([^»]+)»/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) pieces.push({ text: text.slice(last, m.index), lang: 'en' });
+    pieces.push({ text: m[1], lang: 'de' });
+    last = re.lastIndex;
+  }
+  if (last < text.length) pieces.push({ text: text.slice(last), lang: 'en' });
+  return pieces.filter((p) => p.text.trim());
+}
+
+// ---------- hint ladder ----------
+const HINT_LABELS = ['', 'Idea', 'Key words', 'Sentence start', 'Full sentence'];
+function updateHintButton() {
+  const b = $('btn-hint');
+  b.disabled = !state.inSession || state.hintLevel >= 4;
+  b.textContent = state.hintLevel === 0 ? '🆘 Stuck?' : (state.hintLevel >= 4 ? '🆘 That\'s all' : `🆘 More help (${state.hintLevel + 1}/4)`);
+}
+
+async function getHint() {
+  if (!state.sessionId || state.busy || state.hintLevel >= 4) return;
+  const level = state.hintLevel + 1;
+  const b = $('btn-hint'); b.disabled = true; b.textContent = 'Thinking…';
+  try {
+    const data = await postJSON('/api/hint', { session_id: state.sessionId, level });
+    state.hintLevel = level;
+    const box = el('div', 'msg hint');
+    box.appendChild(el('span', 'lvl', `Hint ${level}/4 · ${HINT_LABELS[level]}`));
+    if (data.hint.english) box.appendChild(document.createTextNode(data.hint.english));
+    if (data.hint.german) box.appendChild(el('span', 'hg', data.hint.german));
+    add(box);
+    if (data.hint.german && level >= 2) speakNow([{ text: data.hint.german.replace(/…/g, ''), lang: 'de' }]);
+    updateCost(data.totals);
+  } catch (e) { toast(e.message); }
+  updateHintButton();
+}
+
+// ---------- speech output (queue, German + English voices) ----------
+let queue = [], playing = null, queueToken = 0;
+
+function stopSpeaking() {
+  queue = []; queueToken++;
+  if (playing && playing.pause) playing.pause();
+  playing = null;
+  if (window.speechSynthesis) speechSynthesis.cancel();
+}
+function speakNow(items) { stopSpeaking(); enqueue(items); }
+function enqueue(items) {
+  queue.push(...items);
+  if (!playing) playNext(queueToken);
+}
+async function playNext(token) {
+  if (token !== queueToken) return;
+  const item = queue.shift();
+  if (!item) { playing = null; return; }
+  playing = { pause() {} };
+  try { await speakPiece(item, token); } catch (_) {}
+  if (token === queueToken) { playing = null; playNext(token); }
+}
+
+async function speakPiece({ text, lang, slow }, token) {
+  if (!text || !text.trim()) return;
   const st = state.status;
-  if (st.tts_engine === 'piper' && st.tts.piper_installed && st.tts.voice_ready) {
+  const piperOk = st.tts_engine === 'piper' && st.tts.piper_installed && st.tts.ready && st.tts.ready[lang];
+  if (piperOk) {
     try {
       const res = await fetch('/api/tts', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, slow }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, slow: !!slow, lang }),
       });
       if (!res.ok) throw new Error('tts failed');
       const url = URL.createObjectURL(await res.blob());
-      currentAudio = new Audio(url);
-      currentAudio.onended = () => URL.revokeObjectURL(url);
-      await currentAudio.play();
+      if (token !== queueToken) { URL.revokeObjectURL(url); return; }
+      const audio = new Audio(url);
+      playing = audio;
+      await new Promise((resolve) => {
+        audio.onended = audio.onerror = audio.onpause = resolve;
+        audio.play().catch(resolve);
+      });
+      URL.revokeObjectURL(url);
       return;
-    } catch (_) { /* fall back to browser voice */ }
+    } catch (_) { /* fall through to browser voice */ }
   }
-  if (!window.speechSynthesis) return;
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = 'de-DE'; u.rate = slow ? 0.75 : 1;
-  const voice = speechSynthesis.getVoices().find((v) => v.lang && v.lang.startsWith('de'));
-  if (voice) u.voice = voice;
-  speechSynthesis.speak(u);
+  if (!window.speechSynthesis || token !== queueToken) return;
+  await new Promise((resolve) => {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = lang === 'en' ? 'en-US' : 'de-DE';
+    u.rate = slow ? 0.75 : 1;
+    const voice = speechSynthesis.getVoices().find((v) => v.lang && v.lang.startsWith(lang));
+    if (voice) u.voice = voice;
+    u.onend = u.onerror = resolve;
+    speechSynthesis.speak(u);
+  });
 }
 
 // ---------- settings ----------
@@ -270,7 +485,6 @@ async function saveSettings() {
 async function loadModels() {
   const btn = $('btn-models'); btn.disabled = true; btn.textContent = 'Loading…';
   try {
-    // Save the key first so the server can use it.
     await postJSON('/api/settings', { gemini_api_key: $('s-key').value });
     const { models } = await api('/api/models');
     const list = $('model-list'); list.innerHTML = '';
@@ -283,16 +497,18 @@ async function loadModels() {
 async function refreshVoiceStatus() {
   const v = await api('/api/voice/status');
   const btn = $('btn-voice'), label = $('voice-status');
-  if (!v.piper_installed) { label.textContent = 'Piper is not installed; using browser voice.'; btn.disabled = true; return; }
+  if (!v.piper_installed) { label.textContent = 'Piper is not installed; using browser voices.'; btn.disabled = true; return; }
   if (v.download.state === 'running') {
-    label.textContent = `Downloading… ${Math.round(v.download.progress * 100)}%`; btn.disabled = true;
+    label.textContent = `Downloading ${v.download.current || ''}… ${Math.round(v.download.progress * 100)}%`;
+    btn.disabled = true;
     setTimeout(refreshVoiceStatus, 800); return;
   }
-  btn.disabled = v.voice_ready;
-  if (v.voice_ready) label.textContent = '✓ German voice ready';
+  const allReady = v.ready.de && v.ready.en;
+  btn.disabled = allReady;
+  if (allReady) label.textContent = '✓ German and English voices ready';
   else if (v.download.state === 'error') label.textContent = 'Download failed: ' + v.download.error;
-  else label.textContent = 'German voice not downloaded yet';
-  if (v.voice_ready && state.status && !state.status.tts.voice_ready) refreshStatus();
+  else label.textContent = `German voice: ${v.ready.de ? '✓' : 'missing'} · English voice: ${v.ready.en ? '✓' : 'missing'}`;
+  if (state.status && JSON.stringify(state.status.tts.ready) !== JSON.stringify(v.ready)) refreshStatus();
 }
 
 async function downloadVoice() {
@@ -348,7 +564,7 @@ async function applyUpdate() {
 $('btn-mic').addEventListener('click', () => (state.recording ? stopRecording() : startRecording()));
 let spaceDown = false;
 document.addEventListener('keydown', (e) => {
-  if (e.code !== 'Space' || spaceDown || e.repeat) return;
+  if (e.code !== 'Space' || spaceDown || e.repeat || !state.inSession) return;
   const tag = (document.activeElement && document.activeElement.tagName) || '';
   if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag) || document.querySelector('dialog[open]')) return;
   e.preventDefault(); spaceDown = true; startRecording();
@@ -357,18 +573,23 @@ document.addEventListener('keyup', (e) => {
   if (e.code !== 'Space' || !spaceDown) return;
   e.preventDefault(); spaceDown = false; stopRecording();
 });
-$('text-form').addEventListener('submit', (e) => {
+$('text-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = $('text-input').value.trim();
   if (!text || state.busy) return;
   if (!state.status.configured) { openSettings(); return; }
+  if (!state.inSession) await startScenario(state.lastScenario);
+  if (!state.sessionId) return;
   $('text-input').value = '';
+  stopSpeaking();
   const form = new FormData();
   form.append('session_id', state.sessionId);
   form.append('text', text);
   sendTurn(form, text);
 });
-$('btn-new').addEventListener('click', () => newSession(true));
+$('btn-start').addEventListener('click', () => startScenario(state.lastScenario));
+$('btn-new').addEventListener('click', showStart);
+$('btn-hint').addEventListener('click', getHint);
 $('btn-settings').addEventListener('click', openSettings);
 $('link-settings').addEventListener('click', (e) => { e.preventDefault(); openSettings(); });
 $('settings').addEventListener('close', () => { if ($('settings').returnValue === 'save') saveSettings(); });
@@ -387,5 +608,6 @@ $('btn-whatsnew').addEventListener('click', () => {
   $('whatsnew').showModal();
 });
 if (window.speechSynthesis) speechSynthesis.onvoiceschanged = () => {};
+updateHintButton();
 
 init().catch((e) => toast('Could not start: ' + e.message, 8000));

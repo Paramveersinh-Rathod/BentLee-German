@@ -12,11 +12,12 @@ from . import config
 HF_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 VOICES = {
     "de_DE-thorsten-medium": "de/de_DE/thorsten/medium",
+    "en_US-lessac-medium": "en/en_US/lessac/medium",
 }
 
 _voices: dict = {}
 _load_lock = threading.Lock()
-_download = {"state": "idle", "progress": 0.0, "error": ""}
+_download = {"state": "idle", "progress": 0.0, "error": "", "current": ""}
 
 
 def piper_installed() -> bool:
@@ -44,26 +45,39 @@ def voice_ready(name: str) -> bool:
     return model.exists() and cfg.exists() and model.stat().st_size > 1_000_000
 
 
-def status(name: str) -> dict:
+def status(names: dict) -> dict:
+    """names: {"de": voice_name, "en": voice_name}"""
+    ready = {lang: voice_ready(n) for lang, n in names.items()}
     return {
         "piper_installed": piper_installed(),
-        "voice": name,
-        "voice_ready": voice_ready(name),
+        "voices": names,
+        "ready": ready,
+        "voice_ready": ready.get("de", False),  # kept for v0.1 UI compatibility
         "download": dict(_download),
     }
 
 
-def start_download(name: str) -> dict:
-    if name not in VOICES:
-        raise ValueError(f"Unknown voice {name}")
-    if _download["state"] == "running":
+def start_download(names: list[str]) -> dict:
+    missing = [n for n in names if not voice_ready(n)]
+    for n in missing:
+        if n not in VOICES:
+            raise ValueError(f"Unknown voice {n}")
+    if _download["state"] == "running" or not missing:
         return dict(_download)
-    _download.update(state="running", progress=0.0, error="")
-    threading.Thread(target=_download_voice, args=(name,), daemon=True).start()
+    _download.update(state="running", progress=0.0, error="", current="")
+    threading.Thread(target=_download_all, args=(missing,), daemon=True).start()
     return dict(_download)
 
 
-def _download_voice(name: str) -> None:
+def _download_all(names: list[str]) -> None:
+    for i, name in enumerate(names):
+        _download["current"] = f"{name} ({i + 1}/{len(names)})"
+        if not _download_voice(name):
+            return
+    _download.update(state="done", progress=1.0, current="")
+
+
+def _download_voice(name: str) -> bool:
     config.ensure_dirs()
     try:
         model, cfg = voice_files(name)
@@ -83,9 +97,10 @@ def _download_voice(name: str) -> None:
                         _download["progress"] = min(done / total, 1.0)
             tmp.replace(model)
             cfg.write_bytes(cfg_resp.content)
-        _download.update(state="done", progress=1.0)
+        return True
     except Exception as exc:  # network errors, disk errors
-        _download.update(state="error", error=str(exc)[:300])
+        _download.update(state="error", error=f"{name}: {str(exc)[:300]}")
+        return False
 
 
 def _load(name: str):
@@ -99,7 +114,7 @@ def _load(name: str):
 def synthesize(text: str, name: str, length_scale: float = 1.0) -> bytes:
     """Return WAV bytes. length_scale > 1 speaks slower."""
     if not voice_ready(name):
-        raise RuntimeError("German voice not downloaded yet. Download it in Settings.")
+        raise RuntimeError(f"Voice {name} not downloaded yet. Download voices in Settings.")
     voice = _load(name)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:

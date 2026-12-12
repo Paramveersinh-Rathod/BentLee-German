@@ -4,14 +4,20 @@ A speaking tutor for natural, everyday German. You talk, it listens, corrects yo
 gently, and answers out loud. Gemini does the thinking; your laptop records,
 stores your progress and speaks.
 
-**Version 0.1.0: Foundation**
+**Version 0.2.0: Real conversations**
 
 ## What it does now
 
+- **Start talking** with one click, or pick one of 12 scenarios with a goal.
+- The tutor plays a role (a baker, landlord, colleague…) and tracks your goal.
 - Talk with the mic button, or hold **Space** to talk. Release to send.
+- Mix English in freely. It spots missing words ("receipt → die Quittung"),
+  answers "how do I say…" and grammar questions briefly, and helps when you're stuck.
+- **🆘 Stuck?** gives a hint ladder: idea → key words → sentence start → full sentence.
 - Type instead when you can't speak aloud (German, English or a mix).
 - Up to 2 gentle corrections per turn, including "more natural" suggestions.
-- German replies spoken by a local Piper voice, with a 🐢 slower option.
+- Replies stream in and are spoken right away: German by a local Piper voice,
+  English help by an English voice. Use 🐢 Slower for a slower replay.
 - English translation on demand, plus short English help when you ask.
 - Cost meter: Gemini spend for this session, today and all time.
 - **Update button:** installs new versions from GitHub with one click.
@@ -24,7 +30,7 @@ stores your progress and speaks.
 4. The app opens in your browser at http://127.0.0.1:8765.
 5. Open **⚙ Settings**:
    - paste your Gemini API key ([get one here](https://aistudio.google.com/apikey)),
-   - click **Download German voice** (about 60 MB, once),
+   - click **Download voices** (German + English, about 120 MB, once),
    - click **Save**.
 6. Allow microphone access when the browser asks, and say *"Hallo!"*
 
@@ -68,6 +74,16 @@ Click **Load list** in Settings to choose any model your key can use, and update
 the prices to match, because they only drive the cost meter. The free tier also works,
 within its rate limits.
 
+## Checking the teaching prompt
+
+`evals/run_eval.py` runs 20 sample learner turns through the prompt with your
+key and checks that the tutor corrects, switches language and fills in help
+correctly. It costs a few cents. Run it after changing `app/prompts.py`:
+
+```
+.venv\Scripts\python evals\run_eval.py
+```
+
 ## Privacy
 
 Your voice recordings and messages are sent to Google's Gemini API for each turn.
@@ -87,6 +103,8 @@ python run.py            # or: python -m uvicorn app.main:app --reload --port 87
 | `app/main.py` | FastAPI routes |
 | `app/gemini.py` | One structured Gemini call per turn |
 | `app/prompts.py` | Teaching rules (the tutor's "personality") |
+| `app/scenarios.py` | Scenario cards: setting, role, goal, useful phrases |
+| `evals/` | 20-sample prompt test set |
 | `app/db.py` | SQLite, migrations, backups |
 | `app/tts.py` | Piper voice download and speech |
 | `app/updater.py` | GitHub Releases update |

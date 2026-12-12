@@ -5,7 +5,6 @@ import os
 import sqlite3
 import tempfile
 import zipfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,27 +14,54 @@ os.environ["GT_DATA_DIR"] = TMP
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import config, db, gemini, main, updater  # noqa: E402
+from app import config, db, gemini, main, scenarios, updater  # noqa: E402
+
+
+def make_result(**over):
+    base = dict(
+        transcript="Ich habe gestern in Prag gewesen. How do I say receipt?",
+        english_use="asked_how_to_say",
+        corrections=[gemini.Correction(original="habe … gewesen", corrected="bin … gewesen",
+                                       explanation="'sein' takes 'sein' in the perfect tense.")],
+        german_reply="Ah, du warst gestern in Prag! Brauchst du eine Quittung?",
+        segments=[gemini.Segment(lang="de", text="Ich habe gestern in Prag gewesen."),
+                  gemini.Segment(lang="en", text="How do I say receipt?")],
+        new_words=[gemini.NewWord(english="receipt", german="die Quittung")],
+        reply_english="Ah, you were in Prague yesterday! Do you need a receipt?",
+        english_help="You can say «die Quittung».",
+        goal_status="in_progress",
+    )
+    base.update(over)
+    return gemini.TurnResult(**base)
+
+
+META = SimpleNamespace(prompt_token_count=1000, candidates_token_count=200, thoughts_token_count=50)
 
 
 class FakeModels:
     def __init__(self):
         self.calls = []
+        self.next_result = None
+
+    def _result(self):
+        r = self.next_result or make_result()
+        self.next_result = None
+        return r
 
     def generate_content(self, model, contents, config):
-        self.calls.append(SimpleNamespace(model=model, contents=contents, config=config))
-        result = gemini.TurnResult(
-            transcript="Ich habe gestern in Prag gewesen",
-            corrections=[gemini.Correction(original="habe … gewesen", corrected="bin … gewesen",
-                                           explanation="'sein' takes 'sein' in the perfect tense.")],
-            german_reply="Ah, du warst gestern in Prag! Was hast du da gemacht?",
-            reply_english="Ah, you were in Prague yesterday! What did you do there?",
-            english_help="",
-        )
-        return SimpleNamespace(parsed=result, text=result.model_dump_json(),
-                               usage_metadata=SimpleNamespace(prompt_token_count=1000,
-                                                              candidates_token_count=200,
-                                                              thoughts_token_count=50))
+        self.calls.append(SimpleNamespace(model=model, contents=contents, config=config, stream=False))
+        if config.response_schema is gemini.Hint:
+            parsed = gemini.Hint(english="Ask about the price.", german="Was kostet …")
+        else:
+            parsed = self._result()
+        return SimpleNamespace(parsed=parsed, text=parsed.model_dump_json(), usage_metadata=META)
+
+    def generate_content_stream(self, model, contents, config):
+        self.calls.append(SimpleNamespace(model=model, contents=contents, config=config, stream=True))
+        text = self._result().model_dump_json()
+        for i in range(0, len(text), 17):  # deliberately awkward chunk size
+            yield SimpleNamespace(text=text[i:i + 17], usage_metadata=None)
+        yield SimpleNamespace(text="", usage_metadata=META)
 
     def list(self):
         return [SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
@@ -43,78 +69,215 @@ class FakeModels:
                 SimpleNamespace(name="models/text-embedding", supported_actions=["embedContent"])]
 
 
-fake_models = FakeModels()
-main.client_factory = lambda key: SimpleNamespace(models=fake_models)
+fake = FakeModels()
+main.client_factory = lambda key: SimpleNamespace(models=fake)
 
 
 @pytest.fixture(scope="module")
 def client():
     with TestClient(main.app) as c:
+        c.post("/api/settings", json={"gemini_api_key": "AIzaTEST9999",
+                                      "price_input_per_m": 1.0, "price_output_per_m": 4.0})
         yield c
 
 
-def test_migrations_and_backup():
-    conn = db.connect()
-    assert db.migrate(conn) == len(db.MIGRATIONS)
-    assert db.migrate(conn) == len(db.MIGRATIONS)  # idempotent
-    sid = db.new_session(conn)
-    db.add_turn(conn, sid, "text", "hallo", "Hallo!", 0, "{}")
-    path = db.backup("test")
-    assert path and sqlite3.connect(path).execute("SELECT COUNT(*) FROM turns").fetchone()[0] == 1
+def parse_sse(text):
+    events = []
+    for block in text.strip().split("\n\n"):
+        ev = data = None
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                ev = line[6:].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[5:].strip())
+        events.append((ev, data))
+    return events
 
+
+# ---- database ------------------------------------------------------------
+
+def test_upgrade_from_v01_database(tmp_path, monkeypatch):
+    """A v0.1 database (migration 1 only, with data) upgrades without losing anything."""
+    monkeypatch.setattr(config, "DB_FILE", tmp_path / "tutor.db")
+    monkeypatch.setattr(config, "BACKUP_DIR", tmp_path / "backups")
+    conn = db.connect()
+    conn.executescript(db.MIGRATIONS[0]); conn.execute("PRAGMA user_version = 1")
+    conn.execute("INSERT INTO sessions (started_at) VALUES ('2026-12-12T10:00:00+00:00')")
+    conn.execute("INSERT INTO turns (session_id, created_at, input_kind, user_text, tutor_text, audio_seconds, data_json)"
+                 " VALUES (1, 'x', 'voice', 'Hallo', 'Hallo!', 2.5, '{}')")
+    conn.commit()
+    assert db.migrate(conn) == len(db.MIGRATIONS)
+    s = db.get_session(conn, 1)
+    assert s["scenario_id"] == "free" and s["goal_completed"] == 0 and s["hints_used"] == 0
+    assert conn.execute("SELECT audio_seconds FROM turns").fetchone()[0] == 2.5
+    assert list((tmp_path / "backups").glob("*pre-migration.db")), "backup taken before migrating"
+
+
+def test_migrations_idempotent():
+    conn = db.connect()
+    assert db.migrate(conn) == db.migrate(conn) == len(db.MIGRATIONS)
+
+
+# ---- settings & status ---------------------------------------------------
 
 def test_settings_masking(client):
-    r = client.post("/api/settings", json={"gemini_api_key": "  AIzaSECRET1234 ",
-                                            "github_repo": "https://github.com/me/german-voice-tutor/"})
-    body = r.json()
-    assert body["gemini_api_key"].endswith("1234") and "SECRET" not in body["gemini_api_key"]
+    body = client.post("/api/settings", json={"github_repo": "https://github.com/me/german-voice-tutor/"}).json()
+    assert body["gemini_api_key"].endswith("9999") and "TEST" not in body["gemini_api_key"]
     assert body["github_repo"] == "me/german-voice-tutor"
-    # Sending the masked value back keeps the real key.
     client.post("/api/settings", json={"gemini_api_key": body["gemini_api_key"]})
-    assert config.load_settings()["gemini_api_key"] == "AIzaSECRET1234"
+    assert config.load_settings()["gemini_api_key"] == "AIzaTEST9999"
 
 
-def test_voice_turn_and_cost(client):
-    client.post("/api/settings", json={"price_input_per_m": 1.0, "price_output_per_m": 4.0})
-    sid = client.post("/api/session/new").json()["session_id"]
-    wav = b"RIFF" + b"\x00" * 100
-    r = client.post("/api/turn", data={"session_id": sid, "audio_seconds": "3.2"},
-                    files={"audio": ("t.wav", wav, "audio/wav")})
-    assert r.status_code == 200, r.text
-    data = r.json()
-    assert data["result"]["corrections"][0]["corrected"] == "bin … gewesen"
-    assert data["usage"]["output_tokens"] == 250
-    assert data["usage"]["cost_usd"] == pytest.approx((1000 * 1.0 + 250 * 4.0) / 1e6)
-    assert data["totals"]["session"]["calls"] == 1
-    call = fake_models.calls[-1]
-    assert call.contents[-1].parts[0].inline_data.mime_type == "audio/wav"
-    assert call.config.response_mime_type == "application/json"
-
-    # Second turn sends history.
-    client.post("/api/turn", data={"session_id": sid, "text": "Ich war im Kino."})
-    contents = fake_models.calls[-1].contents
-    assert len(contents) == 3 and contents[1].role == "model"
-    with sqlite3.connect(config.DB_FILE) as c:
-        row = c.execute("SELECT audio_seconds FROM turns WHERE session_id=? ORDER BY id LIMIT 1", (sid,)).fetchone()
-    assert row[0] == pytest.approx(3.2)
-
-
-def test_turn_errors(client):
-    assert client.post("/api/turn", data={"session_id": 99999, "text": "hi"}).status_code == 404
-    sid = client.post("/api/session/new").json()["session_id"]
-    assert client.post("/api/turn", data={"session_id": sid, "text": "  "}).status_code == 400
+def test_status_and_static(client):
+    st = client.get("/api/status").json()
+    assert st["version"] == config.version() and st["configured"]
+    assert set(st["tts"]["ready"]) == {"de", "en"}
+    assert "German Voice Tutor" in client.get("/").text
+    assert client.get("/static/app.js").status_code == 200
 
 
 def test_models_filter(client):
     assert client.get("/api/models").json()["models"] == ["gemini-3.8-flash"]
 
 
-def test_status_and_static(client):
-    st = client.get("/api/status").json()
-    assert st["version"] == config.version() and st["configured"]
-    assert "German Voice Tutor" in client.get("/").text
-    assert client.get("/static/app.js").status_code == 200
+# ---- scenarios & opening -------------------------------------------------
 
+def test_scenarios_and_opening(client):
+    data = client.get("/api/scenarios").json()
+    ids = [s["id"] for s in data["scenarios"]]
+    assert ids[0] == "free" and "bakery" in ids and len(ids) >= 10
+    fake.next_result = make_result(transcript="", english_use="none", corrections=[], segments=[],
+                                   new_words=[], english_help="", goal_status="not_started",
+                                   german_reply="Guten Morgen! Was darf's sein?")
+    r = client.post("/api/session/new", json={"scenario_id": "bakery"}).json()
+    assert r["scenario"]["id"] == "bakery" and r["opening"]["german_reply"].startswith("Guten Morgen")
+    system = fake.calls[-1].config.system_instruction
+    assert "bakery" in system and "Was macht das?" in system
+    with sqlite3.connect(config.DB_FILE) as c:
+        kind = c.execute("SELECT input_kind FROM turns WHERE session_id=?", (r["session_id"],)).fetchone()[0]
+    assert kind == "opening"
+
+
+def test_unknown_scenario_falls_back_to_free(client):
+    r = client.post("/api/session/new", json={"scenario_id": "nope", "opening": False}).json()
+    assert r["scenario"]["id"] == "free" and r["opening"] is None
+
+
+# ---- turns ----------------------------------------------------------------
+
+def test_stream_turn_voice(client):
+    sid = client.post("/api/session/new", json={"scenario_id": "bakery", "opening": False}).json()["session_id"]
+    wav = b"RIFF" + b"\x00" * 100
+    r = client.post("/api/turn/stream", data={"session_id": sid, "audio_seconds": "3.2"},
+                    files={"audio": ("t.wav", wav, "audio/wav")})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(r.text)
+    assert [e for e, _ in events] == ["reply", "done"]
+    reply, done = events[0][1], events[1][1]
+    assert reply["german_reply"].startswith("Ah, du warst") and reply["transcript"].startswith("Ich habe")
+    assert done["result"]["new_words"][0]["german"] == "die Quittung"
+    assert done["usage"]["output_tokens"] == 250
+    assert done["usage"]["cost_usd"] == pytest.approx((1000 * 1.0 + 250 * 4.0) / 1e6)
+    call = fake.calls[-1]
+    assert call.stream and call.contents[-1].parts[0].inline_data.mime_type == "audio/wav"
+    with sqlite3.connect(config.DB_FILE) as c:
+        assert c.execute("SELECT audio_seconds FROM turns WHERE session_id=?", (sid,)).fetchone()[0] == pytest.approx(3.2)
+
+
+def test_history_includes_opening(client):
+    r = client.post("/api/session/new", json={"scenario_id": "cafe"}).json()
+    client.post("/api/turn/stream", data={"session_id": r["session_id"], "text": "Einen Kaffee, bitte."})
+    contents = fake.calls[-1].contents
+    assert contents[0].parts[0].text == "(start the scene)" and contents[1].role == "model"
+    assert "Einen Kaffee" in contents[-1].parts[0].text
+
+
+def test_goal_completion_reported_once(client):
+    sid = client.post("/api/session/new", json={"scenario_id": "bakery", "opening": False}).json()["session_id"]
+    fake.next_result = make_result(goal_status="completed")
+    first = parse_sse(client.post("/api/turn/stream", data={"session_id": sid, "text": "Was macht das?"}).text)[-1][1]
+    fake.next_result = make_result(goal_status="completed")
+    second = parse_sse(client.post("/api/turn/stream", data={"session_id": sid, "text": "Danke!"}).text)[-1][1]
+    assert first["goal_just_completed"] is True and second["goal_just_completed"] is False
+
+
+def test_free_chat_never_completes(client):
+    sid = client.post("/api/session/new", json={"scenario_id": "free", "opening": False}).json()["session_id"]
+    fake.next_result = make_result(goal_status="completed")
+    done = parse_sse(client.post("/api/turn/stream", data={"session_id": sid, "text": "Hallo"}).text)[-1][1]
+    assert done["goal_just_completed"] is False
+
+
+def test_non_stream_turn_still_works(client):
+    sid = client.post("/api/session/new", json={"opening": False}).json()["session_id"]
+    r = client.post("/api/turn", data={"session_id": sid, "text": "Hallo"})
+    assert r.status_code == 200 and r.json()["user_text"] == "Hallo"
+
+
+def test_turn_errors(client):
+    assert client.post("/api/turn/stream", data={"session_id": 99999, "text": "hi"}).status_code == 404
+    sid = client.post("/api/session/new", json={"opening": False}).json()["session_id"]
+    events = parse_sse(client.post("/api/turn/stream", data={"session_id": sid, "text": "  "}).text)
+    assert events[0][0] == "error"
+
+
+def test_stream_error_mid_way(client, monkeypatch):
+    sid = client.post("/api/session/new", json={"opening": False}).json()["session_id"]
+
+    def broken(**kw):
+        yield SimpleNamespace(text='{"transcript": "x"', usage_metadata=None)
+        raise RuntimeError("429 RESOURCE_EXHAUSTED")
+    monkeypatch.setattr(fake, "generate_content_stream", broken)
+    events = parse_sse(client.post("/api/turn/stream", data={"session_id": sid, "text": "Hallo"}).text)
+    assert events[-1][0] == "error" and "rate limit" in events[-1][1]["detail"]
+
+
+# ---- hints ------------------------------------------------------------------
+
+def test_hint_ladder(client):
+    sid = client.post("/api/session/new", json={"scenario_id": "bakery"}).json()["session_id"]
+    r = client.post("/api/hint", json={"session_id": sid, "level": 9}).json()
+    assert r["level"] == 4 and r["hint"]["german"].startswith("Was kostet")
+    assert "level 4 hint" in fake.calls[-1].contents[0].parts[0].text
+    with sqlite3.connect(config.DB_FILE) as c:
+        assert c.execute("SELECT hints_used FROM sessions WHERE id=?", (sid,)).fetchone()[0] == 1
+
+
+# ---- gemini helpers -----------------------------------------------------------
+
+def test_extract_field_partial_json():
+    full = make_result().model_dump_json()
+    cut = full.index('"segments"')
+    assert gemini.extract_field(full[:cut], "german_reply").startswith("Ah, du warst")
+    half = full[: full.index('"german_reply"') + 25]
+    assert gemini.extract_field(half, "german_reply") is None
+    assert gemini.extract_field('{"german_reply": "Er sagt \\"Hallo\\" – schön"', "german_reply") == 'Er sagt "Hallo" – schön'
+
+
+def test_schema_order_reply_before_slow_fields():
+    order = list(gemini.TurnResult.model_fields)
+    assert order.index("german_reply") < order.index("segments") < order.index("english_help")
+
+
+def test_every_scenario_builds_a_prompt():
+    for sc in scenarios.SCENARIOS:
+        assert sc["goal"] in __import__("app.prompts", fromlist=["x"]).system_prompt(sc)
+
+
+def test_eval_checker():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("run_eval", config.APP_DIR / "evals" / "run_eval.py")
+    ev = importlib.util.module_from_spec(spec); spec.loader.exec_module(ev)
+    samples = json.loads((config.APP_DIR / "evals" / "samples.json").read_text(encoding="utf-8"))
+    assert len(samples) == 20
+    s09 = next(x for x in samples if x["id"].startswith("09"))
+    good = make_result(english_use="asked_how_to_say", english_help="Say «Hafermilch».")
+    assert ev.check(s09, good) == []
+    bad = make_result(english_use="none", english_help="", new_words=[])
+    assert len(ev.check(s09, bad)) == 3
+
+
+# ---- updater ---------------------------------------------------------------
 
 def test_version_compare():
     assert updater.is_newer("v0.2.0", "0.1.0")
@@ -157,11 +320,9 @@ class FakeHTTP:
         self.tag = tag
 
     def get(self, url, headers=None):
-        if "releases/latest" in url:
-            return SimpleNamespace(status_code=200, json=lambda: {
-                "tag_name": self.tag, "name": self.tag, "body": "- New stuff",
-                "zipball_url": "https://example/zip"}, text="")
-        return SimpleNamespace(status_code=200, content=_zipball(self.tag.lstrip("v")))
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "tag_name": self.tag, "name": self.tag, "body": "- New stuff",
+            "zipball_url": "https://example/zip"}, text="")
 
 
 def test_check_update():

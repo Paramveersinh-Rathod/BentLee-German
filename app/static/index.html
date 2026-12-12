@@ -34,20 +34,35 @@
     Add your Gemini API key in <a href="#" id="link-settings">Settings</a> to start.
   </div>
 
-  <main id="chat" class="chat" aria-live="polite">
-    <div class="empty" id="empty">
-      <h2>Hallo! 👋</h2>
-      <p>Press the mic (or hold <kbd>Space</kbd>) and say something in German.<br>
-         Mixing in English is fine. You can also type below.</p>
-      <p class="hint">Try: <i>„Hallo, ich heiße … und ich wohne in Prag.“</i></p>
+  <div class="goal-bar hidden" id="goal-bar">
+    <span class="goal-emoji" id="goal-emoji"></span>
+    <div class="goal-text">
+      <b id="goal-title"></b>
+      <span id="goal-desc"></span>
     </div>
-  </main>
+    <span class="chip" id="goal-chip"></span>
+  </div>
+
+  <section class="start" id="start">
+    <h2>Hallo! 👋</h2>
+    <button class="start-btn" id="btn-start">
+      <span class="start-main">▶ Start talking</span>
+      <span class="start-sub" id="start-sub">Free chat</span>
+    </button>
+    <p class="muted">or pick a scenario</p>
+    <div class="grid" id="scenario-grid"></div>
+  </section>
+
+  <main id="chat" class="chat hidden" aria-live="polite"></main>
 
   <footer class="composer">
     <button class="mic" id="btn-mic" aria-label="Start recording" title="Click or hold Space to talk">
       <svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
     </button>
-    <div class="mic-state" id="mic-state">Tap to talk</div>
+    <div class="mic-row">
+      <div class="mic-state" id="mic-state">Tap to talk, or hold Space</div>
+      <button class="btn small ghost" id="btn-hint" type="button" title="Get a hint: each click gives more help">🆘 Stuck?</button>
+    </div>
     <form class="text-form" id="text-form">
       <input id="text-input" type="text" placeholder="…or type in German / English" autocomplete="off">
       <button class="btn primary" type="submit">Send</button>
@@ -82,13 +97,13 @@
         <h3>Voice</h3>
         <label>Tutor voice
           <select id="s-tts">
-            <option value="piper">Piper (local, natural German)</option>
+            <option value="piper">Piper (local German + English voices)</option>
             <option value="browser">Browser voice (no download)</option>
           </select>
         </label>
         <div class="row">
           <span id="voice-status" class="muted">Checking…</span>
-          <button type="button" class="btn small ghost" id="btn-voice">Download German voice (~60 MB)</button>
+          <button type="button" class="btn small ghost" id="btn-voice">Download voices (~120 MB)</button>
         </div>
       </section>
 

@@ -1,11 +1,17 @@
-"""One Gemini call per conversation turn, returning structured JSON."""
+"""Gemini calls: one structured call per turn (streamed), plus openings and hints."""
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
+from typing import Iterator, Literal
 
 from pydantic import BaseModel, Field
 
 from . import prompts
+
+EnglishUse = Literal["none", "vocab_gap", "asked_how_to_say", "grammar_question", "stuck", "other"]
+GoalStatus = Literal["not_started", "in_progress", "completed"]
 
 
 class Correction(BaseModel):
@@ -14,12 +20,33 @@ class Correction(BaseModel):
     explanation: str = Field(description="One short sentence in English")
 
 
+class Segment(BaseModel):
+    lang: Literal["de", "en"]
+    text: str
+
+
+class NewWord(BaseModel):
+    english: str
+    german: str = Field(description="Natural German equivalent; nouns with article")
+
+
 class TurnResult(BaseModel):
+    # Field order = generation order. transcript and german_reply come early so the
+    # reply can be spoken while the rest is still being generated.
     transcript: str = Field(description="Exactly what the learner said, mistakes kept")
+    english_use: EnglishUse
     corrections: list[Correction] = Field(description="At most 2 corrections")
-    german_reply: str = Field(description="Your German reply ending with a follow-up question")
+    german_reply: str = Field(description="In-character German reply")
+    segments: list[Segment] = Field(description="Transcript split into de/en pieces")
+    new_words: list[NewWord]
     reply_english: str = Field(description="English translation of german_reply")
-    english_help: str = Field(description="Short English help, or empty string")
+    english_help: str = Field(description="Short English help with German in «guillemets», or empty")
+    goal_status: GoalStatus
+
+
+class Hint(BaseModel):
+    english: str
+    german: str
 
 
 @dataclass
@@ -53,14 +80,29 @@ def _thinking_config(model: str):
     return types.ThinkingConfig(thinking_level="low")
 
 
-def build_contents(history, audio: bytes | None, text: str | None):
+def _config(system: str, schema, model: str, temperature: float = 0.7):
+    from google.genai import types
+
+    return types.GenerateContentConfig(
+        system_instruction=system,
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=temperature,
+        thinking_config=_thinking_config(model),
+    )
+
+
+def build_contents(history, audio: bytes | None, text: str | None, opening: bool = False):
     from google.genai import types
 
     contents = []
     for row in history:
-        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=row["user_text"] or "(silence)")]))
+        user = row["user_text"] or ("(start the scene)" if row["input_kind"] == "opening" else "(silence)")
+        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user)]))
         contents.append(types.Content(role="model", parts=[types.Part.from_text(text=row["tutor_text"])]))
-    if audio:
+    if opening:
+        parts = [types.Part.from_text(text=prompts.OPENING_INSTRUCTION)]
+    elif audio:
         parts = [
             types.Part.from_bytes(data=audio, mime_type="audio/wav"),
             types.Part.from_text(text=prompts.TURN_INSTRUCTION_AUDIO),
@@ -71,48 +113,118 @@ def build_contents(history, audio: bytes | None, text: str | None):
     return contents
 
 
-def run_turn(client, model: str, history, audio: bytes | None = None, text: str | None = None):
-    """Returns (TurnResult, Usage). Raises GeminiError with a readable message."""
-    from google.genai import types
-
-    if not audio and not (text and text.strip()):
-        raise GeminiError("Nothing to send: record audio or type a message.")
-
-    config = types.GenerateContentConfig(
-        system_instruction=prompts.SYSTEM_PROMPT,
-        response_mime_type="application/json",
-        response_schema=TurnResult,
-        temperature=0.7,
-        thinking_config=_thinking_config(model),
-    )
-    contents = build_contents(history, audio, text)
-    try:
-        response = client.models.generate_content(model=model, contents=contents, config=config)
-    except Exception as exc:  # retry once without thinking config (older/odd models reject it)
-        if "thinking" in str(exc).lower():
-            config.thinking_config = None
-            try:
-                response = client.models.generate_content(model=model, contents=contents, config=config)
-            except Exception as exc2:
-                raise GeminiError(_friendly(exc2)) from exc2
-        else:
-            raise GeminiError(_friendly(exc)) from exc
-
-    result = getattr(response, "parsed", None)
-    if not isinstance(result, TurnResult):
-        try:
-            result = TurnResult.model_validate_json(response.text or "")
-        except Exception as exc:
-            raise GeminiError("Gemini returned an unexpected answer. Please try again.") from exc
-
-    meta = getattr(response, "usage_metadata", None)
-    usage = Usage(
+def _usage(model: str, meta) -> Usage:
+    return Usage(
         model=model,
         input_tokens=int(getattr(meta, "prompt_token_count", 0) or 0),
         output_tokens=int(getattr(meta, "candidates_token_count", 0) or 0)
         + int(getattr(meta, "thoughts_token_count", 0) or 0),
     )
-    return result, usage
+
+
+def _call(client, model, contents, config):
+    """generate_content with one retry without thinking config if the model rejects it."""
+    try:
+        return client.models.generate_content(model=model, contents=contents, config=config)
+    except Exception as exc:
+        if "thinking" in str(exc).lower():
+            config.thinking_config = None
+            try:
+                return client.models.generate_content(model=model, contents=contents, config=config)
+            except Exception as exc2:
+                raise GeminiError(_friendly(exc2)) from exc2
+        raise GeminiError(_friendly(exc)) from exc
+
+
+def _parse(response, schema):
+    result = getattr(response, "parsed", None)
+    if isinstance(result, schema):
+        return result
+    try:
+        return schema.model_validate_json(response.text or "")
+    except Exception as exc:
+        raise GeminiError("Gemini returned an unexpected answer. Please try again.") from exc
+
+
+def _check_input(audio, text, opening):
+    if not opening and not audio and not (text and text.strip()):
+        raise GeminiError("Nothing to send: record audio or type a message.")
+
+
+def run_turn(client, model: str, scenario: dict, history, audio: bytes | None = None,
+             text: str | None = None, opening: bool = False):
+    """Non-streaming turn. Returns (TurnResult, Usage)."""
+    _check_input(audio, text, opening)
+    config = _config(prompts.system_prompt(scenario), TurnResult, model)
+    response = _call(client, model, build_contents(history, audio, text, opening), config)
+    return _parse(response, TurnResult), _usage(model, getattr(response, "usage_metadata", None))
+
+
+_FIELD_RE = {
+    name: re.compile(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % name)
+    for name in ("transcript", "german_reply")
+}
+
+
+def extract_field(buffer: str, name: str) -> str | None:
+    """Return a complete string field from partial JSON, or None if not finished yet."""
+    m = _FIELD_RE[name].search(buffer)
+    if not m:
+        return None
+    try:
+        return json.loads('"' + m.group(1) + '"')
+    except json.JSONDecodeError:
+        return None
+
+
+def stream_turn(client, model: str, scenario: dict, history, audio: bytes | None = None,
+                text: str | None = None) -> Iterator[tuple]:
+    """Yields ("reply", {"transcript", "german_reply"}) as soon as the reply is complete,
+    then ("done", TurnResult, Usage)."""
+    _check_input(audio, text, False)
+    config = _config(prompts.system_prompt(scenario), TurnResult, model)
+    contents = build_contents(history, audio, text)
+    try:
+        stream = client.models.generate_content_stream(model=model, contents=contents, config=config)
+        buffer, meta, sent = "", None, False
+        for chunk in stream:
+            buffer += chunk.text or ""
+            meta = getattr(chunk, "usage_metadata", None) or meta
+            if not sent:
+                reply = extract_field(buffer, "german_reply")
+                if reply is not None:
+                    sent = True
+                    yield "reply", {"transcript": extract_field(buffer, "transcript") or "",
+                                    "german_reply": reply}
+    except GeminiError:
+        raise
+    except Exception as exc:
+        raise GeminiError(_friendly(exc)) from exc
+    try:
+        result = TurnResult.model_validate_json(buffer)
+    except Exception as exc:
+        raise GeminiError("Gemini returned an unexpected answer. Please try again.") from exc
+    if not sent:
+        yield "reply", {"transcript": result.transcript, "german_reply": result.german_reply}
+    yield "done", result, _usage(model, meta)
+
+
+def run_hint(client, model: str, scenario: dict, history, level: int):
+    from google.genai import types
+
+    lines = []
+    for row in history[-8:]:
+        if row["user_text"]:
+            lines.append(f"Learner: {row['user_text']}")
+        lines.append(f"Partner: {row['tutor_text']}")
+    prompt = (
+        f"Scene: {scenario['setting']}\nPartner role: {scenario['role']}\n"
+        f"Learner's goal: {scenario['goal']}\n\nConversation so far:\n" + "\n".join(lines)
+        + f"\n\nGive a level {level} hint."
+    )
+    config = _config(prompts.HINT_SYSTEM, Hint, model, temperature=0.5)
+    response = _call(client, model, [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])], config)
+    return _parse(response, Hint), _usage(model, getattr(response, "usage_metadata", None))
 
 
 def list_models(client) -> list[str]:

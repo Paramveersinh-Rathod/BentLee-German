@@ -41,6 +41,12 @@ MIGRATIONS: list[str] = [
         cost_usd REAL NOT NULL
     );
     """,
+    # 2 (v0.2.0): scenarios, goal tracking, hint counter
+    """
+    ALTER TABLE sessions ADD COLUMN scenario_id TEXT NOT NULL DEFAULT 'free';
+    ALTER TABLE sessions ADD COLUMN goal_completed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN hints_used INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
@@ -101,19 +107,40 @@ def _prune_backups(keep: int) -> None:
 
 # ---- queries -------------------------------------------------------------
 
-def new_session(conn) -> int:
+def new_session(conn, scenario_id: str = "free") -> int:
     with conn:
-        cur = conn.execute("INSERT INTO sessions (started_at) VALUES (?)", (now(),))
+        cur = conn.execute("INSERT INTO sessions (started_at, scenario_id) VALUES (?, ?)", (now(), scenario_id))
     return cur.lastrowid
 
 
+def get_session(conn, session_id: int):
+    return conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+
+
 def session_exists(conn, session_id: int) -> bool:
-    return conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is not None
+    return get_session(conn, session_id) is not None
+
+
+def last_scenario(conn) -> str:
+    row = conn.execute("SELECT scenario_id FROM sessions s WHERE EXISTS"
+                       " (SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.input_kind != 'opening')"
+                       " ORDER BY id DESC LIMIT 1").fetchone()
+    return row["scenario_id"] if row else "free"
+
+
+def mark_goal_completed(conn, session_id: int) -> None:
+    with conn:
+        conn.execute("UPDATE sessions SET goal_completed = 1 WHERE id = ?", (session_id,))
+
+
+def add_hint(conn, session_id: int) -> None:
+    with conn:
+        conn.execute("UPDATE sessions SET hints_used = hints_used + 1 WHERE id = ?", (session_id,))
 
 
 def recent_turns(conn, session_id: int, limit: int = 12) -> list[sqlite3.Row]:
     rows = conn.execute(
-        "SELECT user_text, tutor_text FROM turns WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT user_text, tutor_text, input_kind FROM turns WHERE session_id = ? ORDER BY id DESC LIMIT ?",
         (session_id, limit),
     ).fetchall()
     return list(reversed(rows))
