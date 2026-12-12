@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>German Voice Tutor</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="flag" aria-hidden="true"></span>
+      <div>
+        <h1>German Voice Tutor</h1>
+        <span class="version" id="version">v…</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="cost" id="cost" title="Gemini API cost (estimate)">
+        <span>Session <b id="cost-session">$0.0000</b></span>
+        <span>Today <b id="cost-today">$0.0000</b></span>
+      </div>
+      <button class="btn ghost" id="btn-new" title="Start a new conversation">New chat</button>
+      <button class="btn ghost icon" id="btn-settings" title="Settings" aria-label="Settings">⚙</button>
+    </div>
+  </header>
+
+  <div class="banner hidden" id="update-banner">
+    <span id="update-text"></span>
+    <button class="btn small ghost" id="btn-whatsnew">What's new</button>
+    <button class="btn small primary" id="btn-update">Update now</button>
+  </div>
+  <div class="banner warn hidden" id="setup-banner">
+    Add your Gemini API key in <a href="#" id="link-settings">Settings</a> to start.
+  </div>
+
+  <main id="chat" class="chat" aria-live="polite">
+    <div class="empty" id="empty">
+      <h2>Hallo! 👋</h2>
+      <p>Press the mic (or hold <kbd>Space</kbd>) and say something in German.<br>
+         Mixing in English is fine. You can also type below.</p>
+      <p class="hint">Try: <i>„Hallo, ich heiße … und ich wohne in Prag.“</i></p>
+    </div>
+  </main>
+
+  <footer class="composer">
+    <button class="mic" id="btn-mic" aria-label="Start recording" title="Click or hold Space to talk">
+      <svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
+    </button>
+    <div class="mic-state" id="mic-state">Tap to talk</div>
+    <form class="text-form" id="text-form">
+      <input id="text-input" type="text" placeholder="…or type in German / English" autocomplete="off">
+      <button class="btn primary" type="submit">Send</button>
+    </form>
+  </footer>
+
+  <dialog id="settings">
+    <form method="dialog" class="settings-form" id="settings-form">
+      <h2>Settings</h2>
+
+      <section>
+        <h3>Gemini</h3>
+        <label>API key
+          <input id="s-key" type="password" placeholder="Paste your Gemini API key" autocomplete="off">
+        </label>
+        <p class="muted">Get one at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>. Stored only on this computer.</p>
+        <label>Model
+          <div class="row">
+            <input id="s-model" list="model-list" placeholder="gemini-3.8-flash">
+            <datalist id="model-list"></datalist>
+            <button type="button" class="btn small ghost" id="btn-models">Load list</button>
+          </div>
+        </label>
+        <div class="row two">
+          <label>Input price ($ / 1M tokens)<input id="s-pin" type="number" step="0.01" min="0"></label>
+          <label>Output price ($ / 1M tokens)<input id="s-pout" type="number" step="0.01" min="0"></label>
+        </div>
+        <p class="muted">Used only for the cost meter. Check current prices on Google's pricing page.</p>
+      </section>
+
+      <section>
+        <h3>Voice</h3>
+        <label>Tutor voice
+          <select id="s-tts">
+            <option value="piper">Piper (local, natural German)</option>
+            <option value="browser">Browser voice (no download)</option>
+          </select>
+        </label>
+        <div class="row">
+          <span id="voice-status" class="muted">Checking…</span>
+          <button type="button" class="btn small ghost" id="btn-voice">Download German voice (~60 MB)</button>
+        </div>
+      </section>
+
+      <section>
+        <h3>Updates</h3>
+        <label>GitHub repository
+          <input id="s-repo" placeholder="owner/german-voice-tutor">
+        </label>
+        <label>GitHub token (only for a private repo)
+          <input id="s-token" type="password" placeholder="optional" autocomplete="off">
+        </label>
+        <div class="row">
+          <span id="update-status" class="muted"></span>
+          <button type="button" class="btn small ghost" id="btn-check">Check for updates</button>
+        </div>
+      </section>
+
+      <div class="dialog-actions">
+        <button class="btn ghost" value="cancel" formnovalidate>Close</button>
+        <button class="btn primary" id="btn-save" value="save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="whatsnew">
+    <form method="dialog">
+      <h2 id="whatsnew-title">What's new</h2>
+      <pre id="whatsnew-body" class="notes"></pre>
+      <div class="dialog-actions"><button class="btn primary">OK</button></div>
+    </form>
+  </dialog>
+
+  <div class="toast hidden" id="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
