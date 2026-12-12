@@ -10,11 +10,15 @@ from pydantic import BaseModel, Field
 
 from . import prompts
 
+Category = Literal["article", "case", "word_order", "verb_form", "tense", "preposition",
+                   "vocabulary", "spelling", "naturalness", "other"]
+Level = Literal["A1", "A2", "B1", "B2", "C1", "C2"]
 EnglishUse = Literal["none", "vocab_gap", "asked_how_to_say", "grammar_question", "stuck", "other"]
 GoalStatus = Literal["not_started", "in_progress", "completed"]
 
 
 class Correction(BaseModel):
+    category: Category
     original: str = Field(description="The learner's words containing the error, as said")
     corrected: str = Field(description="The corrected or more natural version")
     explanation: str = Field(description="One short sentence in English")
@@ -47,6 +51,35 @@ class TurnResult(BaseModel):
 class Hint(BaseModel):
     english: str
     german: str
+
+
+class Drill(BaseModel):
+    category: Category
+    wrong: str = Field(description="What the learner said (the faulty sentence or phrase)")
+    right: str = Field(description="Full correct, natural sentence to practise saying")
+    explanation: str = Field(description="One short English sentence")
+
+
+class SessionReview(BaseModel):
+    summary: str = Field(description="2 short sentences in English, encouraging and honest")
+    went_well: list[str] = Field(description="1 to 3 specific things the learner did well")
+    drills: list[Drill] = Field(description="Up to 3 most useful mistakes to practise, most important first")
+    interests: list[str] = Field(description="Topics the learner showed interest in (short), may be empty")
+    learner_facts: list[str] = Field(description="Durable facts the learner said about themselves, short, may be empty")
+
+
+class LevelResult(BaseModel):
+    level: Level
+    confidence: Literal["low", "medium", "high"]
+    summary: str = Field(description="2 sentences in English explaining the estimate")
+    strengths: list[str]
+    to_improve: list[str]
+
+
+class DrillCheck(BaseModel):
+    heard: str = Field(description="What the learner said")
+    correct: bool
+    feedback: str = Field(description="One short encouraging English sentence")
 
 
 @dataclass
@@ -152,10 +185,10 @@ def _check_input(audio, text, opening):
 
 
 def run_turn(client, model: str, scenario: dict, history, audio: bytes | None = None,
-             text: str | None = None, opening: bool = False):
+             text: str | None = None, opening: bool = False, learner: str = ""):
     """Non-streaming turn. Returns (TurnResult, Usage)."""
     _check_input(audio, text, opening)
-    config = _config(prompts.system_prompt(scenario), TurnResult, model)
+    config = _config(prompts.system_prompt(scenario, learner), TurnResult, model)
     response = _call(client, model, build_contents(history, audio, text, opening), config)
     return _parse(response, TurnResult), _usage(model, getattr(response, "usage_metadata", None))
 
@@ -178,11 +211,11 @@ def extract_field(buffer: str, name: str) -> str | None:
 
 
 def stream_turn(client, model: str, scenario: dict, history, audio: bytes | None = None,
-                text: str | None = None) -> Iterator[tuple]:
+                text: str | None = None, learner: str = "") -> Iterator[tuple]:
     """Yields ("reply", {"transcript", "german_reply"}) as soon as the reply is complete,
     then ("done", TurnResult, Usage)."""
     _check_input(audio, text, False)
-    config = _config(prompts.system_prompt(scenario), TurnResult, model)
+    config = _config(prompts.system_prompt(scenario, learner), TurnResult, model)
     contents = build_contents(history, audio, text)
     try:
         stream = client.models.generate_content_stream(model=model, contents=contents, config=config)
@@ -225,6 +258,43 @@ def run_hint(client, model: str, scenario: dict, history, level: int):
     config = _config(prompts.HINT_SYSTEM, Hint, model, temperature=0.5)
     response = _call(client, model, [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])], config)
     return _parse(response, Hint), _usage(model, getattr(response, "usage_metadata", None))
+
+
+def _single(client, model, system, schema, parts, temperature=0.4):
+    from google.genai import types
+
+    config = _config(system, schema, model, temperature=temperature)
+    response = _call(client, model, [types.Content(role="user", parts=parts)], config)
+    return _parse(response, schema), _usage(model, getattr(response, "usage_metadata", None))
+
+
+def run_review(client, model: str, scenario: dict, transcript: str, learner: str = ""):
+    from google.genai import types
+
+    text = (f"Scenario: {scenario['title']}. Goal: {scenario['goal']}\n{learner}\n"
+            f"SESSION TRANSCRIPT (corrections already given are marked):\n{transcript}")
+    return _single(client, model, prompts.REVIEW_SYSTEM, SessionReview, [types.Part.from_text(text=text)])
+
+
+def run_level(client, model: str, transcript: str):
+    from google.genai import types
+
+    return _single(client, model, prompts.LEVEL_SYSTEM, LevelResult,
+                   [types.Part.from_text(text="LEVEL CHECK TRANSCRIPT:\n" + transcript)], temperature=0.2)
+
+
+def run_drill_check(client, model: str, target: str, audio: bytes | None = None, text: str | None = None):
+    from google.genai import types
+
+    if not audio and not (text and text.strip()):
+        raise GeminiError("Say or type the sentence first.")
+    parts = [types.Part.from_text(text=f"Target sentence: {target}")]
+    if audio:
+        parts.append(types.Part.from_bytes(data=audio, mime_type="audio/wav"))
+        parts.append(types.Part.from_text(text="The learner's attempt is the attached audio."))
+    else:
+        parts.append(types.Part.from_text(text=f"The learner typed: {text}"))
+    return _single(client, model, prompts.DRILL_SYSTEM, DrillCheck, parts, temperature=0.2)
 
 
 def list_models(client) -> list[str]:

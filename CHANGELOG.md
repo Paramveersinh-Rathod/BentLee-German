@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.0 (2026-12-12): Memory
+
+- **Level check:** 6 questions that get harder, then an estimated CEFR speaking level with strengths and points to work on. It reminds you every 3 weeks, with no endpoint (A1 to C2)
+- **Learner profile (👤):** level history, speaking minutes, sessions, recurring mistakes, interests, facts the tutor remembers, and collected words. Click × to make it forget something
+- **The tutor uses your profile:** it pitches German at your level, brings up your interests, and prioritises your recurring mistakes
+- **Mistake categories:** articles, cases, word order, verb forms, tenses, prepositions, word choice, pronunciation, naturalness
+- **Finish & review:** speaking time, a summary, what went well, new words, and up to 3 drills
+- **Drills:** say the corrected sentence out loud (or type it) and get it checked
+- "New chat" offers a review first if the session isn't reviewed yet
+- Database upgrade 3: profile, mistakes, words, level checks and drills. Mistakes and words from your v0.2 conversations are imported automatically
+
 ## v0.2.0 (2026-12-12): Real conversations
 
 - **One-click start:** "Start talking" opens your last scenario, and the tutor speaks first

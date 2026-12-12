@@ -21,6 +21,7 @@
         <span>Today <b id="cost-today">$0.0000</b></span>
       </div>
       <button class="btn ghost" id="btn-new" title="Start a new conversation">New chat</button>
+      <button class="btn ghost icon" id="btn-profile" title="My profile" aria-label="My profile">👤</button>
       <button class="btn ghost icon" id="btn-settings" title="Settings" aria-label="Settings">⚙</button>
     </div>
   </header>
@@ -41,10 +42,16 @@
       <span id="goal-desc"></span>
     </div>
     <span class="chip" id="goal-chip"></span>
+    <button class="btn small primary" id="btn-finish">Finish &amp; review</button>
   </div>
 
   <section class="start" id="start">
     <h2>Hallo! 👋</h2>
+    <p class="level-line" id="level-line"></p>
+    <button class="level-cta hidden" id="btn-level">
+      <span class="cta-main">🎯 <span id="level-cta-text">Find your level</span></span>
+      <span class="cta-sub">6 questions · about 5 minutes</span>
+    </button>
     <button class="start-btn" id="btn-start">
       <span class="start-main">▶ Start talking</span>
       <span class="start-sub" id="start-sub">Free chat</span>
@@ -54,8 +61,9 @@
   </section>
 
   <main id="chat" class="chat hidden" aria-live="polite"></main>
+  <section id="review" class="review hidden" aria-live="polite"></section>
 
-  <footer class="composer">
+  <footer class="composer" id="composer">
     <button class="mic" id="btn-mic" aria-label="Start recording" title="Click or hold Space to talk">
       <svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
     </button>
@@ -125,6 +133,15 @@
         <button class="btn ghost" value="cancel" formnovalidate>Close</button>
         <button class="btn primary" id="btn-save" value="save">Save</button>
       </div>
+    </form>
+  </dialog>
+
+  <dialog id="profile">
+    <form method="dialog">
+      <h2>My profile</h2>
+      <div id="profile-body" class="profile-body"></div>
+      <p class="muted">Stored only on this computer. The tutor uses this to personalise conversations.</p>
+      <div class="dialog-actions"><button class="btn primary">Close</button></div>
     </form>
   </dialog>
 

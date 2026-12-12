@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, gemini, scenarios, tts, updater
+from . import config, db, gemini, memory, scenarios, tts, updater
 
 STATIC_DIR = config.APP_DIR / "app" / "static"
 MAX_AUDIO_BYTES = 15 * 1024 * 1024  # ~7 min of 16 kHz WAV; Gemini inline limit is 20 MB
@@ -108,7 +108,33 @@ def _voice_names(s: dict) -> dict:
 def scenario_list():
     with conn() as c:
         last = db.last_scenario(c)
-    return {"scenarios": scenarios.public_list(), "last": last}
+        p = memory.get_profile(c)
+    if last == "placement":
+        last = "free"
+    return {"scenarios": scenarios.public_list(), "last": last,
+            "profile": {"level": p["level"], "level_checked_at": p["level_checked_at"],
+                        "level_check_due": memory.level_check_due(p)}}
+
+
+@app.get("/api/profile")
+def profile():
+    with conn() as c:
+        return memory.overview(c)
+
+
+class ForgetIn(BaseModel):
+    kind: str
+    value: str
+
+
+@app.post("/api/profile/forget")
+def profile_forget(body: ForgetIn):
+    with conn() as c:
+        try:
+            memory.forget(c, body.kind, body.value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return memory.overview(c)
 
 
 class SessionIn(BaseModel):
@@ -128,13 +154,15 @@ def session_new(body: SessionIn | None = None):
     scenario = scenarios.get(body.scenario_id)
     s = config.load_settings()
     with conn() as c:
-        sid = db.new_session(c, scenario["id"])
+        kind = "placement" if scenario["id"] == "placement" else "chat"
+        sid = db.new_session(c, scenario["id"], kind)
         out = {"session_id": sid, "scenario": {k: scenario[k] for k in ("id", "emoji", "title", "level", "goal")},
                "opening": None, "error": None}
         if body.opening and s["gemini_api_key"]:
             try:
                 client = client_factory(s["gemini_api_key"])
-                result, usage = gemini.run_turn(client, s["model"], scenario, [], opening=True)
+                result, usage = gemini.run_turn(client, s["model"], scenario, [], opening=True,
+                                                learner=memory.prompt_block(c))
                 _record_usage(c, sid, usage, s)
                 db.add_turn(c, sid, "opening", "", result.german_reply, 0.0, result.model_dump_json())
                 out["opening"] = {"german_reply": result.german_reply, "reply_english": result.reply_english}
@@ -151,21 +179,33 @@ def _load_turn_context(c, session_id: int):
     return session, scenarios.get(session["scenario_id"]), db.recent_turns(c, session_id)
 
 
+def _user_turns(c, session_id: int) -> int:
+    return c.execute("SELECT COUNT(*) FROM turns WHERE session_id = ? AND input_kind != 'opening'",
+                     (session_id,)).fetchone()[0]
+
+
 def _save_turn(c, session, audio_bytes, text, audio_seconds, result, usage, s) -> dict:
     sid = session["id"]
     cost = _record_usage(c, sid, usage, s)
     kind = "voice" if audio_bytes else "text"
     user_text = result.transcript if audio_bytes else (text.strip() or result.transcript)
-    db.add_turn(c, sid, kind, user_text, result.german_reply,
-                audio_seconds if audio_bytes else 0.0, result.model_dump_json())
+    turn_id = db.add_turn(c, sid, kind, user_text, result.german_reply,
+                          audio_seconds if audio_bytes else 0.0, result.model_dump_json())
+    memory.record_turn(c, sid, turn_id, result)
+    placement = None
+    if session["kind"] == "placement":
+        answered = _user_turns(c, sid)
+        placement = {"answered": answered, "needed": scenarios.PLACEMENT_QUESTIONS,
+                     "ready": answered >= scenarios.PLACEMENT_QUESTIONS}
     goal_just_completed = result.goal_status == "completed" and not session["goal_completed"] \
-        and session["scenario_id"] != "free"
+        and session["scenario_id"] not in ("free", "placement")
     if goal_just_completed:
         db.mark_goal_completed(c, sid)
     return {
         "result": result.model_dump(),
         "user_text": user_text,
         "goal_just_completed": goal_just_completed,
+        "placement": placement,
         "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
                   "cost_usd": round(cost, 6)},
         "totals": db.usage_summary(c, sid),
@@ -192,7 +232,8 @@ async def turn(
         session, scenario, history = _load_turn_context(c, session_id)
         try:
             client = client_factory(s["gemini_api_key"])
-            result, usage = gemini.run_turn(client, s["model"], scenario, history, audio=audio_bytes, text=text)
+            result, usage = gemini.run_turn(client, s["model"], scenario, history, audio=audio_bytes, text=text,
+                                            learner=memory.prompt_block(c))
         except gemini.GeminiError as exc:
             raise HTTPException(400, str(exc))
         return _save_turn(c, session, audio_bytes, text, audio_seconds, result, usage, s)
@@ -220,7 +261,9 @@ async def turn_stream(
             session, scenario, history = _load_turn_context(c, session_id)
             try:
                 client = client_factory(s["gemini_api_key"])
-                for item in gemini.stream_turn(client, s["model"], scenario, history, audio=audio_bytes, text=text):
+                learner = memory.prompt_block(c)
+                for item in gemini.stream_turn(client, s["model"], scenario, history, audio=audio_bytes,
+                                               text=text, learner=learner):
                     if item[0] == "reply":
                         yield _sse("reply", item[1])
                     else:
@@ -258,6 +301,81 @@ def hint(body: HintIn):
 def usage(session_id: int | None = None):
     with conn() as c:
         return db.usage_summary(c, session_id)
+
+
+# ---- review, drills, level check -------------------------------------------
+
+@app.post("/api/session/{session_id}/review")
+def session_review(session_id: int):
+    s = config.load_settings()
+    with conn() as c:
+        session = db.get_session(c, session_id)
+        if session is None:
+            raise HTTPException(404, "Session not found.")
+        if session["kind"] == "placement":
+            raise HTTPException(400, "Level checks are assessed with /api/level/assess.")
+        stats = memory.session_stats(c, session_id)
+        words = memory.session_words(c, session_id)
+        if session["reviewed_at"] and session["summary_json"]:
+            review = json.loads(session["summary_json"])
+        else:
+            if stats["user_turns"] == 0:
+                raise HTTPException(400, "Say something first. There is nothing to review yet.")
+            scenario = scenarios.get(session["scenario_id"])
+            try:
+                client = client_factory(s["gemini_api_key"])
+                result, usage = gemini.run_review(client, s["model"], scenario,
+                                                  memory.session_transcript(c, session_id),
+                                                  memory.prompt_block(c))
+            except gemini.GeminiError as exc:
+                raise HTTPException(400, str(exc))
+            _record_usage(c, session_id, usage, s)
+            memory.save_review(c, session_id, result)
+            review = result.model_dump()
+        return {"review": review, "drills": memory.drills_for(c, session_id), "stats": stats,
+                "words": words, "totals": db.usage_summary(c, session_id)}
+
+
+@app.post("/api/drill/{drill_id}/check")
+async def drill_check(drill_id: int, text: str = Form(""), audio: UploadFile | None = File(None)):
+    audio_bytes = await _read_audio(audio)
+    s = config.load_settings()
+    with conn() as c:
+        row = c.execute("SELECT * FROM drills WHERE id = ?", (drill_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Drill not found.")
+        try:
+            client = client_factory(s["gemini_api_key"])
+            result, usage = gemini.run_drill_check(client, s["model"], row["right"], audio=audio_bytes, text=text)
+        except gemini.GeminiError as exc:
+            raise HTTPException(400, str(exc))
+        _record_usage(c, row["session_id"], usage, s)
+        drill = memory.record_drill_attempt(c, drill_id, result.correct)
+        return {"check": result.model_dump(), "drill": drill, "totals": db.usage_summary(c, row["session_id"])}
+
+
+class LevelIn(BaseModel):
+    session_id: int
+
+
+@app.post("/api/level/assess")
+def level_assess(body: LevelIn):
+    s = config.load_settings()
+    with conn() as c:
+        session = db.get_session(c, body.session_id)
+        if session is None or session["kind"] != "placement":
+            raise HTTPException(400, "Not a level-check session.")
+        if _user_turns(c, body.session_id) < 3:
+            raise HTTPException(400, "Answer at least 3 questions first.")
+        try:
+            client = client_factory(s["gemini_api_key"])
+            result, usage = gemini.run_level(client, s["model"], memory.session_transcript(c, body.session_id))
+        except gemini.GeminiError as exc:
+            raise HTTPException(400, str(exc))
+        _record_usage(c, body.session_id, usage, s)
+        memory.save_level_check(c, body.session_id, result)
+        return {"result": result.model_dump(), "history": memory.level_history(c),
+                "totals": db.usage_summary(c, body.session_id)}
 
 
 # ---- voice ----------------------------------------------------------------

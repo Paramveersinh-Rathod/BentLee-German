@@ -4,9 +4,13 @@ A speaking tutor for natural, everyday German. You talk, it listens, corrects yo
 gently, and answers out loud. Gemini does the thinking; your laptop records,
 stores your progress and speaks.
 
-**Version 0.2.0: Real conversations**
+**Version 0.3.0: Memory**
 
 ## What it does now
+
+- **Level check** (6 questions, about 5 min) estimates your speaking level. It repeats every 3 weeks.
+- **It remembers you:** level, recurring mistakes, interests, words. See 👤 My profile.
+- **Finish & review** ends a session with a summary and drills you say out loud.
 
 - **Start talking** with one click, or pick one of 12 scenarios with a goal.
 - The tutor plays a role (a baker, landlord, colleague…) and tracks your goal.
@@ -46,7 +50,7 @@ Everything personal is stored in `%USERPROFILE%\.german-voice-tutor\`
 | File | Contents |
 |---|---|
 | `settings.json` | API key, model, prices, update settings |
-| `tutor.db` | Conversations and usage (SQLite) |
+| `tutor.db` | Conversations, your profile, mistakes, words, level checks (SQLite) |
 | `backups/` | Automatic database backups (last 10) |
 | `voices/` | The downloaded Piper voice |
 
@@ -104,6 +108,7 @@ python run.py            # or: python -m uvicorn app.main:app --reload --port 87
 | `app/gemini.py` | One structured Gemini call per turn |
 | `app/prompts.py` | Teaching rules (the tutor's "personality") |
 | `app/scenarios.py` | Scenario cards: setting, role, goal, useful phrases |
+| `app/memory.py` | Learner profile, mistakes, words, reviews, level checks |
 | `evals/` | 20-sample prompt test set |
 | `app/db.py` | SQLite, migrations, backups |
 | `app/tts.py` | Piper voice download and speech |

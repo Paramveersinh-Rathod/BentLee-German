@@ -88,7 +88,17 @@ SCENARIOS: list[dict] = [
     },
 ]
 
-BY_ID = {s["id"]: s for s in SCENARIOS}
+# Hidden scenario used for the level check (not shown as a card).
+PLACEMENT = {
+    "id": "placement", "emoji": "🎯", "title": "Level check", "level": "",
+    "setting": "A relaxed 5-minute chat to estimate the learner's speaking level.",
+    "role": "a friendly, patient examiner",
+    "goal": "Answer 6 questions so the tutor can estimate your level",
+    "chunks": [],
+}
+PLACEMENT_QUESTIONS = 6
+
+BY_ID = {s["id"]: s for s in SCENARIOS + [PLACEMENT]}
 
 
 def get(scenario_id: str | None) -> dict:

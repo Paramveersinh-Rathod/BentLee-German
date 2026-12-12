@@ -5,6 +5,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   sessionId: null, scenario: null, status: null, scenarios: [], lastScenario: 'free',
   recording: null, busy: false, update: null, hintLevel: 0, inSession: false,
+  profile: null, kind: 'chat', userTurns: 0, reviewed: false, placementReady: false,
 };
 
 // ---------- helpers ----------
@@ -39,7 +40,7 @@ function add(node) { $('chat').appendChild(node); scrollDown(); return node; }
 async function init() {
   await refreshStatus();
   const data = await api('/api/scenarios');
-  state.scenarios = data.scenarios; state.lastScenario = data.last;
+  state.scenarios = data.scenarios; state.lastScenario = data.last; state.profile = data.profile;
   renderStartScreen();
   updateCost();
   if (state.status.update_configured) checkUpdate(false);
@@ -51,9 +52,27 @@ async function refreshStatus() {
   $('setup-banner').classList.toggle('hidden', state.status.configured);
 }
 
-function scenarioById(id) { return state.scenarios.find((s) => s.id === id) || state.scenarios[0]; }
+const PLACEMENT = { id: 'placement', emoji: '🎯', title: 'Level check', level: '', goal: 'Answer 6 questions so I can estimate your speaking level' };
+function scenarioById(id) {
+  if (id === 'placement') return PLACEMENT;
+  return state.scenarios.find((s) => s.id === id) || state.scenarios[0];
+}
+function daysAgo(iso) {
+  if (!iso) return '';
+  const d = Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
+  return d <= 0 ? 'today' : d === 1 ? 'yesterday' : `${d} days ago`;
+}
 
 function renderStartScreen() {
+  const p = state.profile || {};
+  const line = $('level-line'); line.innerHTML = '';
+  if (p.level) {
+    line.append('Your speaking level: ', el('span', 'badge', p.level), ` · checked ${daysAgo(p.level_checked_at)} · `);
+  }
+  const link = el('a', '', 'My profile'); link.href = '#'; link.onclick = (e) => { e.preventDefault(); openProfile(); };
+  line.append(link);
+  $('btn-level').classList.toggle('hidden', !p.level_check_due);
+  $('level-cta-text').textContent = p.level ? 'Time for your level check' : 'Find your level first';
   const last = scenarioById(state.lastScenario);
   $('start-sub').textContent = `${last.emoji} ${last.title}`;
   const grid = $('scenario-grid'); grid.innerHTML = '';
@@ -72,17 +91,33 @@ function showStart() {
   state.inSession = false; state.sessionId = null;
   $('start').classList.remove('hidden');
   $('chat').classList.add('hidden');
+  $('review').classList.add('hidden');
   $('goal-bar').classList.add('hidden');
+  $('composer').classList.remove('hidden');
+  refreshProfileSummary().then(renderStartScreen);
   renderStartScreen();
+  updateCost();
+}
+
+async function refreshProfileSummary() {
+  try { const d = await api('/api/scenarios'); state.profile = d.profile; state.lastScenario = d.last; } catch (_) {}
+}
+
+function needsReview() {
+  return state.inSession && state.kind === 'chat' && state.userTurns >= 2 && !state.reviewed;
 }
 
 // ---------- sessions ----------
 async function startScenario(id) {
   if (!state.status.configured) { openSettings(); return; }
   const sc = scenarioById(id);
-  state.scenario = sc; state.lastScenario = sc.id; state.hintLevel = 0; state.inSession = true;
+  state.scenario = sc; state.hintLevel = 0; state.inSession = true;
+  if (sc.id !== 'placement') state.lastScenario = sc.id;
+  state.kind = sc.id === 'placement' ? 'placement' : 'chat';
+  state.userTurns = 0; state.reviewed = false; state.placementReady = false;
   updateHintButton();
-  $('start').classList.add('hidden');
+  $('start').classList.add('hidden'); $('review').classList.add('hidden');
+  $('composer').classList.remove('hidden'); $('btn-finish').classList.remove('hidden');
   $('chat').classList.remove('hidden'); $('chat').innerHTML = '';
   setGoal(sc, 'not_started');
   const pending = add(el('div', 'msg tutor pending', '…'));
@@ -109,8 +144,18 @@ function setGoal(sc, status) {
   $('goal-title').textContent = sc.title;
   $('goal-desc').textContent = 'Goal: ' + sc.goal;
   const chip = $('goal-chip');
-  chip.classList.toggle('hidden', sc.id === 'free');
   chip.className = 'chip' + (sc.id === 'free' ? ' hidden' : '');
+  const fin = $('btn-finish');
+  if (sc.id === 'placement') {
+    const n = Math.min(state.userTurns, 6);
+    chip.textContent = state.placementReady ? '✓ Done' : `Question ${Math.min(n + 1, 6)}/6`;
+    if (state.placementReady) chip.classList.add('done'); else chip.classList.add('progress');
+    fin.textContent = 'See my level';
+    fin.disabled = state.userTurns < 3;
+    fin.title = state.userTurns < 3 ? 'Answer at least 3 questions first' : '';
+    return;
+  }
+  fin.textContent = 'Finish & review'; fin.disabled = false; fin.title = '';
   if (status === 'completed') { chip.textContent = '✓ Goal reached'; chip.classList.add('done'); }
   else if (status === 'in_progress') { chip.textContent = 'In progress'; chip.classList.add('progress'); }
   else chip.textContent = 'Not started';
@@ -126,10 +171,10 @@ async function updateCost(totals) {
 }
 
 // ---------- recording (16 kHz mono WAV) ----------
-async function startRecording() {
+async function startRecording(onDone = sendVoiceTurn, button = $('btn-mic'), stateEl = $('mic-state')) {
   if (state.recording || state.busy) return;
   if (!state.status.configured) { openSettings(); return; }
-  if (!state.inSession) { await startScenario(state.lastScenario); return; }
+  if (onDone === sendVoiceTurn && !state.inSession) { await startScenario(state.lastScenario); return; }
   stopSpeaking();
   let stream;
   try {
@@ -146,10 +191,10 @@ async function startRecording() {
   const chunks = [];
   node.port.onmessage = (ev) => chunks.push(ev.data);
   source.connect(node);
-  state.recording = { stream, ctx, node, source, chunks, started: performance.now() };
-  $('btn-mic').classList.add('recording');
-  $('btn-mic').setAttribute('aria-label', 'Stop recording');
-  $('mic-state').textContent = 'Listening… tap again (or release Space) to send';
+  state.recording = { stream, ctx, node, source, chunks, started: performance.now(), onDone, button, stateEl };
+  button.classList.add('recording');
+  button.setAttribute('aria-label', 'Stop recording');
+  if (stateEl) stateEl.textContent = 'Listening… tap again to send';
 }
 
 async function stopRecording() {
@@ -161,14 +206,18 @@ async function stopRecording() {
   rec.stream.getTracks().forEach((t) => t.stop());
   const rate = rec.ctx.sampleRate;
   await rec.ctx.close();
-  $('btn-mic').classList.remove('recording');
-  $('btn-mic').setAttribute('aria-label', 'Start recording');
-  if (seconds < 0.5) { $('mic-state').textContent = 'Too short. Hold a bit longer.'; return; }
+  rec.button.classList.remove('recording');
+  rec.button.setAttribute('aria-label', 'Start recording');
+  if (seconds < 0.5) { if (rec.stateEl) rec.stateEl.textContent = 'Too short. Hold a bit longer.'; return; }
   const wav = encodeWav(downsample(merge(rec.chunks), rate, 16000), 16000);
+  await rec.onDone(new Blob([wav], { type: 'audio/wav' }), seconds);
+}
+
+async function sendVoiceTurn(blob, seconds) {
   const form = new FormData();
   form.append('session_id', state.sessionId);
   form.append('audio_seconds', seconds.toFixed(2));
-  form.append('audio', new Blob([wav], { type: 'audio/wav' }), 'turn.wav');
+  form.append('audio', blob, 'turn.wav');
   await sendTurn(form, '🎤 …');
 }
 
@@ -313,10 +362,22 @@ function finishTurn(userEl, tutorEl, data, wasVoice) {
   finishTutor(tutorEl, r);
   if (r.english_help) enqueue(helpPieces(r.english_help));
 
+  state.userTurns += 1;
+  if (data.placement) {
+    const wasReady = state.placementReady;
+    state.placementReady = data.placement.ready;
+    if (data.placement.ready && !wasReady) {
+      const msg = add(el('div', 'msg system', '✅ That\'s all 6 questions! '));
+      const b = el('button', 'btn small primary', 'See my level'); b.onclick = assessLevel;
+      msg.appendChild(b);
+    }
+  }
   if (state.scenario) {
     setGoal(state.scenario, r.goal_status);
     if (data.goal_just_completed) {
-      add(el('div', 'msg system', '🎉 Goal reached! Keep chatting, or tap "New chat" for another scenario.'));
+      const msg = add(el('div', 'msg system', '🎉 Goal reached! Keep chatting, or '));
+      const b = el('button', 'btn small primary', 'Finish & review'); b.onclick = showReview;
+      msg.appendChild(b);
     }
   }
   updateCost(data.totals);
@@ -364,6 +425,217 @@ function helpPieces(text) {
   }
   if (last < text.length) pieces.push({ text: text.slice(last), lang: 'en' });
   return pieces.filter((p) => p.text.trim());
+}
+
+// ---------- session review & drills ----------
+function stat(value, label) {
+  const d = el('div', 'stat'); d.append(el('b', '', value), el('span', '', label)); return d;
+}
+
+async function showReview(after) {
+  if (!state.sessionId || state.busy) return;
+  stopSpeaking();
+  if (state.recording) { state.recording.onDone = async () => {}; await stopRecording(); }
+  const box = $('review');
+  $('chat').classList.add('hidden'); $('composer').classList.add('hidden');
+  box.classList.remove('hidden'); box.innerHTML = '';
+  $('btn-finish').classList.add('hidden');
+  box.appendChild(el('p', 'muted', 'Reviewing your session…'));
+  try {
+    const data = await api(`/api/session/${state.sessionId}/review`, { method: 'POST' });
+    state.reviewed = true;
+    renderReview(data);
+    updateCost(data.totals);
+  } catch (e) {
+    box.innerHTML = '';
+    box.appendChild(el('div', 'msg error', e.message));
+    const back = el('button', 'btn', 'Back to conversation'); back.onclick = backToChat;
+    box.appendChild(back);
+  }
+}
+
+function backToChat() {
+  $('review').classList.add('hidden');
+  $('btn-finish').classList.remove('hidden');
+  $('chat').classList.remove('hidden'); $('composer').classList.remove('hidden');
+  scrollDown();
+}
+
+function renderReview(data) {
+  const box = $('review'); box.innerHTML = '';
+  const r = data.review, st = data.stats;
+  box.appendChild(el('h2', '', `${state.scenario ? state.scenario.emoji + ' ' : ''}Session review`));
+  const stats = el('div', 'stats');
+  stats.append(stat((st.speaking_seconds / 60).toFixed(1) + ' min', 'speaking'),
+               stat(String(st.user_turns), 'turns'),
+               stat(String(st.corrections), 'corrections'),
+               stat(String(data.words.length), 'new words'));
+  box.appendChild(stats);
+  box.appendChild(el('p', '', r.summary));
+  if (r.went_well && r.went_well.length) {
+    box.appendChild(el('h3', '', '👏 Went well'));
+    const ul = el('ul'); r.went_well.forEach((x) => ul.appendChild(el('li', '', x))); box.appendChild(ul);
+  }
+  if (data.drills.length) {
+    box.appendChild(el('h3', '', '🎯 Practise these: say each one out loud'));
+    data.drills.forEach((d) => box.appendChild(renderDrill(d)));
+  }
+  if (data.words.length) {
+    box.appendChild(el('h3', '', '📚 New words'));
+    const words = el('div', 'tags');
+    for (const w of data.words) {
+      const t = el('span', 'word'); t.append(w.english + ' → ', el('b', '', w.german));
+      t.onclick = () => speakNow([{ text: w.german, lang: 'de' }]);
+      words.appendChild(t);
+    }
+    box.appendChild(words);
+  }
+  const actions = el('div', 'review-actions');
+  const next = el('button', 'btn primary', 'Start a new chat'); next.onclick = showStart;
+  const back = el('button', 'btn ghost', 'Back to conversation'); back.onclick = backToChat;
+  actions.append(next, back);
+  box.appendChild(actions);
+}
+
+function renderDrill(d) {
+  const card = el('div', 'drill' + (d.passed ? ' passed' : ''));
+  card.appendChild(el('div', 'was', d.wrong));
+  card.appendChild(el('div', 'target', d.right));
+  card.appendChild(el('div', 'why', d.explanation));
+  const row = el('div', 'row');
+  const listen = el('button', 'btn small ghost', '🔊 Listen'); listen.type = 'button';
+  listen.onclick = () => speakNow([{ text: d.right, lang: 'de' }]);
+  const slow = el('button', 'btn small ghost', '🐢'); slow.type = 'button'; slow.title = 'Slower';
+  slow.onclick = () => speakNow([{ text: d.right, lang: 'de', slow: true }]);
+  const mic = el('button', 'mic-small', '🎤 Say it'); mic.type = 'button';
+  const result = el('div', 'result', d.passed ? '✓ Nailed it' : '');
+  if (d.passed) result.classList.add('ok');
+  const check = async (form) => {
+    const spoken = form.has('audio');
+    result.className = 'result'; result.textContent = 'Checking…';
+    try {
+      const res = await api(`/api/drill/${d.id}/check`, { method: 'POST', body: form });
+      result.className = 'result ' + (res.check.correct ? 'ok' : 'no');
+      result.textContent = (res.check.correct ? '✓ ' : '↻ ') + res.check.feedback
+        + (spoken && res.check.heard ? `  (heard: “${res.check.heard}”)` : '');
+      if (res.drill.passed) card.classList.add('passed');
+      updateCost(res.totals);
+    } catch (e) { result.className = 'result no'; result.textContent = e.message; }
+  };
+  mic.onclick = () => {
+    if (state.recording) { stopRecording(); return; }
+    startRecording(async (blob) => {
+      const form = new FormData(); form.append('audio', blob, 'drill.wav'); await check(form);
+    }, mic, null);
+  };
+  const input = el('input'); input.placeholder = 'or type it'; input.type = 'text';
+  input.onkeydown = (e) => {
+    if (e.key !== 'Enter' || !input.value.trim()) return;
+    e.preventDefault();
+    const form = new FormData(); form.append('text', input.value.trim()); check(form);
+  };
+  row.append(listen, slow, mic, input);
+  card.append(row, result);
+  return card;
+}
+
+// ---------- level check ----------
+async function assessLevel() {
+  if (!state.sessionId || state.busy) return;
+  stopSpeaking();
+  const box = $('review');
+  $('chat').classList.add('hidden'); $('composer').classList.add('hidden');
+  box.classList.remove('hidden'); box.innerHTML = '';
+  $('btn-finish').classList.add('hidden');
+  box.appendChild(el('p', 'muted', 'Estimating your level…'));
+  try {
+    const data = await postJSON('/api/level/assess', { session_id: state.sessionId });
+    state.reviewed = true;
+    const r = data.result;
+    box.innerHTML = '';
+    box.appendChild(el('h2', '', '🎯 Your speaking level'));
+    box.appendChild(el('div', 'level-big', r.level));
+    box.appendChild(el('p', 'muted', `Confidence: ${r.confidence}. This is an estimate, not an official grade.`));
+    box.appendChild(el('p', '', r.summary));
+    if (r.strengths.length) {
+      box.appendChild(el('h3', '', '💪 Strengths'));
+      const ul = el('ul'); r.strengths.forEach((x) => ul.appendChild(el('li', '', x))); box.appendChild(ul);
+    }
+    if (r.to_improve.length) {
+      box.appendChild(el('h3', '', '🔧 Work on'));
+      const ul = el('ul'); r.to_improve.forEach((x) => ul.appendChild(el('li', '', x))); box.appendChild(ul);
+    }
+    if (data.history.length > 1) {
+      box.appendChild(el('p', 'muted', 'History: ' + data.history.slice().reverse().map((h) => `${h.date} ${h.level}`).join(' → ')));
+    }
+    box.appendChild(el('p', 'muted', 'The tutor now pitches conversations at this level. Next check in about 3 weeks.'));
+    const actions = el('div', 'review-actions');
+    const go = el('button', 'btn primary', '▶ Start talking'); go.onclick = () => startScenario(state.lastScenario);
+    const home = el('button', 'btn ghost', 'Home'); home.onclick = showStart;
+    actions.append(go, home); box.appendChild(actions);
+    updateCost(data.totals);
+    refreshProfileSummary();
+  } catch (e) {
+    box.innerHTML = '';
+    box.appendChild(el('div', 'msg error', e.message));
+    const back = el('button', 'btn', 'Back to the level check'); back.onclick = backToChat;
+    box.appendChild(back);
+  }
+}
+
+// ---------- profile ----------
+async function openProfile() {
+  $('profile-body').innerHTML = '';
+  $('profile').showModal();
+  try { renderProfile(await api('/api/profile')); }
+  catch (e) { $('profile-body').appendChild(el('p', 'msg error', e.message)); }
+}
+
+function renderProfile(p) {
+  const body = $('profile-body'); body.innerHTML = '';
+  const stats = el('div', 'stats');
+  stats.append(stat(p.level || '–', 'level'), stat(p.speaking_minutes + ' min', 'speaking'),
+               stat(String(p.sessions), 'sessions'), stat(String(p.word_count), 'words'));
+  body.appendChild(stats);
+  if (p.level_history.length) {
+    body.appendChild(el('p', 'muted', 'Level checks: ' + p.level_history.slice().reverse().map((h) => `${h.date} ${h.level}`).join(' → ')));
+  }
+  const lv = el('button', 'btn small ghost', p.level ? '🎯 Retake level check' : '🎯 Take the level check'); lv.type = 'button';
+  lv.style.alignSelf = 'flex-start';
+  lv.onclick = () => { $('profile').close(); startScenario('placement'); };
+  body.appendChild(lv);
+
+  body.appendChild(el('h3', '', 'Recurring mistakes'));
+  if (!p.top_mistakes.length) body.appendChild(el('p', 'muted', 'None yet. Start talking!'));
+  const ml = el('div', 'mlist');
+  for (const m of p.top_mistakes) {
+    const row = el('div');
+    row.append(el('b', '', m.label), ' ', el('span', 'n', `${m.count}×`), el('br'),
+               el('span', 'n', `“${m.example_wrong}” → “${m.example_right}”`));
+    ml.appendChild(row);
+  }
+  body.appendChild(ml);
+
+  const tagList = (title, items, kind) => {
+    body.appendChild(el('h3', '', title));
+    if (!items.length) { body.appendChild(el('p', 'muted', 'Nothing yet.')); return; }
+    const tags = el('div', 'tags');
+    for (const v of items) {
+      const t = el('span', 'tag', v);
+      const x = el('button', '', '×'); x.type = 'button'; x.title = 'Forget this';
+      x.onclick = async () => renderProfile(await postJSON('/api/profile/forget', { kind, value: v }));
+      t.appendChild(x); tags.appendChild(t);
+    }
+    body.appendChild(tags);
+  };
+  tagList('Interests the tutor knows', p.interests, 'interest');
+  tagList('Things the tutor remembers about you', p.notes, 'note');
+
+  body.appendChild(el('h3', '', `Words you've collected (${p.word_count})`));
+  if (!p.words.length) body.appendChild(el('p', 'muted', 'Words you look up or are missing appear here.'));
+  const wl = el('div', 'wordlist');
+  for (const w of p.words) { const d = el('div', '', w.german + ' '); d.appendChild(el('span', '', '· ' + w.english)); wl.appendChild(d); }
+  body.appendChild(wl);
 }
 
 // ---------- hint ladder ----------
@@ -564,7 +836,7 @@ async function applyUpdate() {
 $('btn-mic').addEventListener('click', () => (state.recording ? stopRecording() : startRecording()));
 let spaceDown = false;
 document.addEventListener('keydown', (e) => {
-  if (e.code !== 'Space' || spaceDown || e.repeat || !state.inSession) return;
+  if (e.code !== 'Space' || spaceDown || e.repeat || !state.inSession || $('composer').classList.contains('hidden')) return;
   const tag = (document.activeElement && document.activeElement.tagName) || '';
   if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag) || document.querySelector('dialog[open]')) return;
   e.preventDefault(); spaceDown = true; startRecording();
@@ -588,7 +860,10 @@ $('text-form').addEventListener('submit', async (e) => {
   sendTurn(form, text);
 });
 $('btn-start').addEventListener('click', () => startScenario(state.lastScenario));
-$('btn-new').addEventListener('click', showStart);
+$('btn-level').addEventListener('click', () => startScenario('placement'));
+$('btn-new').addEventListener('click', () => (needsReview() ? showReview() : showStart()));
+$('btn-finish').addEventListener('click', () => (state.kind === 'placement' ? assessLevel() : showReview()));
+$('btn-profile').addEventListener('click', openProfile);
 $('btn-hint').addEventListener('click', getHint);
 $('btn-settings').addEventListener('click', openSettings);
 $('link-settings').addEventListener('click', (e) => { e.preventDefault(); openSettings(); });

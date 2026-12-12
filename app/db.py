@@ -6,13 +6,87 @@ database in place without losing learning history.
 """
 from __future__ import annotations
 
-import shutil
+import json
 import sqlite3
+from typing import Callable, Union
 from datetime import datetime, timezone
 
 from . import config
 
-MIGRATIONS: list[str] = [
+def _migration_3(conn: sqlite3.Connection) -> None:
+    """v0.3.0: learner memory. Also backfills mistakes and words from v0.2 turns."""
+    conn.executescript("""
+    CREATE TABLE learner_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        level TEXT NOT NULL DEFAULT '',
+        level_checked_at TEXT,
+        interests_json TEXT NOT NULL DEFAULT '[]',
+        notes_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT
+    );
+    INSERT INTO learner_profile (id) VALUES (1);
+    CREATE TABLE mistakes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER,
+        turn_id INTEGER,
+        created_at TEXT NOT NULL,
+        category TEXT NOT NULL,
+        wrong TEXT NOT NULL,
+        right TEXT NOT NULL,
+        explanation TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_mistakes_category ON mistakes(category);
+    CREATE TABLE vocabulary (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        german TEXT NOT NULL,
+        german_key TEXT NOT NULL UNIQUE,
+        english TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'gap',
+        times_seen INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+    );
+    CREATE TABLE level_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER,
+        created_at TEXT NOT NULL,
+        level TEXT NOT NULL,
+        details_json TEXT NOT NULL
+    );
+    CREATE TABLE drills (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        category TEXT NOT NULL,
+        wrong TEXT NOT NULL,
+        right TEXT NOT NULL,
+        explanation TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        passed INTEGER NOT NULL DEFAULT 0
+    );
+    ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat';
+    ALTER TABLE sessions ADD COLUMN reviewed_at TEXT;
+    ALTER TABLE sessions ADD COLUMN summary_json TEXT;
+    """)
+    rows = conn.execute("SELECT id, session_id, created_at, data_json FROM turns").fetchall()
+    for row in rows:
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        for c in data.get("corrections") or []:
+            conn.execute(
+                "INSERT INTO mistakes (session_id, turn_id, created_at, category, wrong, right, explanation)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (row["session_id"], row["id"], row["created_at"], c.get("category") or "other",
+                 c.get("original", ""), c.get("corrected", ""), c.get("explanation", "")))
+        for w in data.get("new_words") or []:
+            upsert_word(conn, w.get("german", ""), w.get("english", ""), "gap", row["created_at"])
+
+
+Migration = Union[str, Callable[[sqlite3.Connection], None]]
+
+MIGRATIONS: list[Migration] = [
     # 1 (v0.1.0): sessions, turns, API usage
     """
     CREATE TABLE sessions (
@@ -47,6 +121,8 @@ MIGRATIONS: list[str] = [
     ALTER TABLE sessions ADD COLUMN goal_completed INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE sessions ADD COLUMN hints_used INTEGER NOT NULL DEFAULT 0;
     """,
+    # 3 (v0.3.0): learner memory
+    _migration_3,
 ]
 
 
@@ -74,8 +150,12 @@ def migrate(conn: sqlite3.Connection) -> int:
     if current > 0:
         backup("pre-migration")
     for number in range(current, len(MIGRATIONS)):
+        step = MIGRATIONS[number]
         with conn:
-            conn.executescript(MIGRATIONS[number])
+            if callable(step):
+                step(conn)
+            else:
+                conn.executescript(step)
             conn.execute(f"PRAGMA user_version = {number + 1}")
     return schema_version(conn)
 
@@ -107,10 +187,27 @@ def _prune_backups(keep: int) -> None:
 
 # ---- queries -------------------------------------------------------------
 
-def new_session(conn, scenario_id: str = "free") -> int:
+def new_session(conn, scenario_id: str = "free", kind: str = "chat") -> int:
     with conn:
-        cur = conn.execute("INSERT INTO sessions (started_at, scenario_id) VALUES (?, ?)", (now(), scenario_id))
+        cur = conn.execute("INSERT INTO sessions (started_at, scenario_id, kind) VALUES (?, ?, ?)",
+                           (now(), scenario_id, kind))
     return cur.lastrowid
+
+
+def word_key(german: str) -> str:
+    return " ".join(german.lower().split())
+
+
+def upsert_word(conn, german: str, english: str, source: str = "gap", when: str | None = None) -> None:
+    german, english = (german or "").strip(), (english or "").strip()
+    if not german:
+        return
+    when = when or now()
+    conn.execute(
+        "INSERT INTO vocabulary (german, german_key, english, source, times_seen, created_at, last_seen_at)"
+        " VALUES (?, ?, ?, ?, 1, ?, ?)"
+        " ON CONFLICT(german_key) DO UPDATE SET times_seen = times_seen + 1, last_seen_at = excluded.last_seen_at",
+        (german, word_key(german), english, source, when, when))
 
 
 def get_session(conn, session_id: int):
@@ -140,7 +237,7 @@ def add_hint(conn, session_id: int) -> None:
 
 def recent_turns(conn, session_id: int, limit: int = 12) -> list[sqlite3.Row]:
     rows = conn.execute(
-        "SELECT user_text, tutor_text, input_kind FROM turns WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, user_text, tutor_text, input_kind FROM turns WHERE session_id = ? ORDER BY id DESC LIMIT ?",
         (session_id, limit),
     ).fetchall()
     return list(reversed(rows))

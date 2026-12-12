@@ -21,7 +21,7 @@ def make_result(**over):
     base = dict(
         transcript="Ich habe gestern in Prag gewesen. How do I say receipt?",
         english_use="asked_how_to_say",
-        corrections=[gemini.Correction(original="habe … gewesen", corrected="bin … gewesen",
+        corrections=[gemini.Correction(category="tense", original="habe … gewesen", corrected="bin … gewesen",
                                        explanation="'sein' takes 'sein' in the perfect tense.")],
         german_reply="Ah, du warst gestern in Prag! Brauchst du eine Quittung?",
         segments=[gemini.Segment(lang="de", text="Ich habe gestern in Prag gewesen."),
@@ -50,8 +50,21 @@ class FakeModels:
 
     def generate_content(self, model, contents, config):
         self.calls.append(SimpleNamespace(model=model, contents=contents, config=config, stream=False))
-        if config.response_schema is gemini.Hint:
+        schema = config.response_schema
+        if schema is gemini.Hint:
             parsed = gemini.Hint(english="Ask about the price.", german="Was kostet …")
+        elif schema is gemini.SessionReview:
+            parsed = gemini.SessionReview(
+                summary="Nice session. Watch the perfect tense.", went_well=["Clear greeting"],
+                drills=[gemini.Drill(category="tense", wrong="Ich habe gestern in Prag gewesen",
+                                     right="Ich bin gestern in Prag gewesen.", explanation="sein + gewesen")] * 4,
+                interests=["football", "coding"], learner_facts=["studies in Prague"])
+        elif schema is gemini.LevelResult:
+            parsed = gemini.LevelResult(level="A2", confidence="medium", summary="Solid basics.",
+                                        strengths=["greetings"], to_improve=["past tense"])
+        elif schema is gemini.DrillCheck:
+            said = contents[0].parts[-1].text
+            parsed = gemini.DrillCheck(heard=said, correct="bin" in said, feedback="Good!" if "bin" in said else "Use 'bin'.")
         else:
             parsed = self._result()
         return SimpleNamespace(parsed=parsed, text=parsed.model_dump_json(), usage_metadata=META)
@@ -275,6 +288,101 @@ def test_eval_checker():
     assert ev.check(s09, good) == []
     bad = make_result(english_use="none", english_help="", new_words=[])
     assert len(ev.check(s09, bad)) == 3
+
+
+# ---- v0.3 memory -------------------------------------------------------------
+
+def test_upgrade_from_v02_backfills_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_FILE", tmp_path / "tutor.db")
+    monkeypatch.setattr(config, "BACKUP_DIR", tmp_path / "backups")
+    conn = db.connect()
+    conn.executescript(db.MIGRATIONS[0]); conn.executescript(db.MIGRATIONS[1]); conn.execute("PRAGMA user_version = 2")
+    old = json.dumps({"corrections": [{"original": "der Kaffee", "corrected": "einen Kaffee", "explanation": "acc"}],
+                      "new_words": [{"english": "receipt", "german": "die Quittung"}]})
+    conn.execute("INSERT INTO sessions (started_at, scenario_id) VALUES ('2026-12-12T10:00:00+00:00', 'bakery')")
+    for _ in range(2):
+        conn.execute("INSERT INTO turns (session_id, created_at, input_kind, user_text, tutor_text, audio_seconds, data_json)"
+                     " VALUES (1, '2026-12-12T10:01:00+00:00', 'voice', 'x', 'y', 1, ?)", (old,))
+    conn.commit()
+    assert db.migrate(conn) == len(db.MIGRATIONS)
+    assert conn.execute("SELECT COUNT(*) FROM mistakes WHERE category='other'").fetchone()[0] == 2
+    w = conn.execute("SELECT german, times_seen FROM vocabulary").fetchall()
+    assert [(r[0], r[1]) for r in w] == [("die Quittung", 2)]
+    assert db.get_session(conn, 1)["kind"] == "chat"
+    from app import memory
+    assert memory.get_profile(conn)["level"] == "" and memory.level_check_due(memory.get_profile(conn))
+
+
+def test_turns_feed_memory_and_prompt(client):
+    sid = client.post("/api/session/new", json={"scenario_id": "bakery", "opening": False}).json()["session_id"]
+    client.post("/api/turn/stream", data={"session_id": sid, "text": "Ich habe gestern in Prag gewesen."})
+    prof = client.get("/api/profile").json()
+    assert prof["word_count"] >= 1 and any(w["german"] == "die Quittung" for w in prof["words"])
+    assert prof["top_mistakes"][0]["category"] == "tense"
+    client.post("/api/turn/stream", data={"session_id": sid, "text": "Noch was"})
+    system = fake.calls[-1].config.system_instruction
+    assert "THE LEARNER" in system and "Tenses" in system
+
+
+def test_review_and_drills(client):
+    sid = client.post("/api/session/new", json={"scenario_id": "bakery", "opening": False}).json()["session_id"]
+    assert client.post(f"/api/session/{sid}/review").status_code == 400  # nothing said yet
+    client.post("/api/turn/stream", data={"session_id": sid, "audio_seconds": "4.0"},
+                files={"audio": ("t.wav", b"RIFF" + b"\x00" * 50, "audio/wav")})
+    r = client.post(f"/api/session/{sid}/review").json()
+    assert r["review"]["summary"].startswith("Nice") and len(r["drills"]) == 3  # capped at 3
+    assert r["stats"]["speaking_seconds"] == 4.0 and r["stats"]["user_turns"] == 1
+    assert r["words"][0]["german"] == "die Quittung"
+    calls_before = len(fake.calls)
+    again = client.post(f"/api/session/{sid}/review").json()  # stored, no new Gemini call
+    assert len(fake.calls) == calls_before and again["review"]["summary"] == r["review"]["summary"]
+    prof = client.get("/api/profile").json()
+    assert "football" in prof["interests"] and "studies in Prague" in prof["notes"]
+
+    d = r["drills"][0]["id"]
+    bad = client.post(f"/api/drill/{d}/check", data={"text": "Ich habe in Prag gewesen."}).json()
+    assert bad["check"]["correct"] is False and bad["drill"]["attempts"] == 1 and bad["drill"]["passed"] == 0
+    good = client.post(f"/api/drill/{d}/check", data={"text": "Ich bin gestern in Prag gewesen."}).json()
+    assert good["drill"]["passed"] == 1 and good["drill"]["attempts"] == 2
+    assert client.post("/api/drill/99999/check", data={"text": "x"}).status_code == 404
+
+
+def test_forget_interest_and_note(client):
+    prof = client.get("/api/profile").json()
+    assert "coding" in prof["interests"]
+    prof = client.post("/api/profile/forget", json={"kind": "interest", "value": "coding"}).json()
+    assert "coding" not in prof["interests"]
+    prof = client.post("/api/profile/forget", json={"kind": "note", "value": "studies in Prague"}).json()
+    assert "studies in Prague" not in prof["notes"]
+    assert client.post("/api/profile/forget", json={"kind": "x", "value": "y"}).status_code == 400
+
+
+def test_placement_flow(client):
+    r = client.post("/api/session/new", json={"scenario_id": "placement", "opening": False}).json()
+    sid = r["session_id"]
+    assert client.post("/api/level/assess", json={"session_id": sid}).status_code == 400  # too few answers
+    last = None
+    for i in range(6):
+        last = parse_sse(client.post("/api/turn/stream", data={"session_id": sid, "text": f"Antwort {i}"}).text)[-1][1]
+    assert last["placement"] == {"answered": 6, "needed": 6, "ready": True}
+    assert "LEVEL CHECK RULES" in fake.calls[-1].config.system_instruction
+    res = client.post("/api/level/assess", json={"session_id": sid}).json()
+    assert res["result"]["level"] == "A2" and res["history"][0]["level"] == "A2"
+    sc = client.get("/api/scenarios").json()
+    assert sc["profile"]["level"] == "A2" and sc["profile"]["level_check_due"] is False
+    assert "placement" not in [x["id"] for x in sc["scenarios"]] and sc["last"] != "placement"
+    assert client.post(f"/api/session/{sid}/review").status_code == 400
+    chat = client.post("/api/session/new", json={"scenario_id": "free", "opening": False}).json()["session_id"]
+    assert client.post("/api/level/assess", json={"session_id": chat}).status_code == 400
+    client.post("/api/turn/stream", data={"session_id": chat, "text": "Hallo"})
+    assert "Estimated speaking level: A2" in fake.calls[-1].config.system_instruction
+
+
+def test_level_due_after_three_weeks():
+    from app import memory
+    old = {"level": "A2", "level_checked_at": "2026-01-01T00:00:00+00:00", "interests": [], "notes": []}
+    assert memory.level_check_due(old)
+    assert memory.level_check_due({**old, "level_checked_at": None})
 
 
 # ---- updater ---------------------------------------------------------------
