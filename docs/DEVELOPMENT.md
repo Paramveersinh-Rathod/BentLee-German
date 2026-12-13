@@ -69,8 +69,11 @@ docs/                  this guide
 
 ## Releasing
 
-1. Commit, then tag `vX.Y.Z` (same as VERSION).
-2. Publish a GitHub Release for the tag, with the CHANGELOG entry as notes.
+Releases are automatic (`.github/workflows/release.yml`):
+
+1. Bump `VERSION` and add the matching `## vX.Y.Z (date): Title` section to `CHANGELOG.md`.
+2. Push to `main`. GitHub Actions runs the tests, then creates tag `vX.Y.Z` and a Release
+   with that changelog section as its notes. Nothing is published if a test fails.
 3. Users see "Update available" and click **Update now**.
    The updater backs up the database, installs the release, deletes files the release
    no longer has (inside `app/`, `tests/`, `evals/`, `docs/`), installs packages and restarts.

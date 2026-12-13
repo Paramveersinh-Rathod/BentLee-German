@@ -73,6 +73,7 @@ Current version: **0.3.2**
 |---|---|---|---|
 | F37 | Prompt test set: 20 sample turns checked against the teaching prompt | 0.2 | `evals/` |
 | F38 | Automated tests (no API key needed) | 0.1 | `tests/` |
+| F39 | Automatic GitHub Releases when the version changes (tests must pass first) | 0.3.2 | `.github/workflows/release.yml` |
 
 ## Removed features
 

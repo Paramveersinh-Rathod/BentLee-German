@@ -1,0 +1,63 @@
+# Publishes a GitHub Release whenever VERSION changes on main.
+# The app's Update button installs the latest release.
+# Steps: run the tests -> skip if this version is already released -> create tag + release
+# with the matching CHANGELOG.md section as the notes.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - VERSION
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: |
+          python -m pip install --quiet fastapi uvicorn python-multipart httpx pydantic google-genai pytest
+          python -m pytest -q
+
+      - name: Read version and notes
+        id: meta
+        run: |
+          python - <<'EOF'
+          import os, re
+          version = open("VERSION").read().strip()
+          tag = f"v{version}"
+          log = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## {re.escape(tag)} \(([^)]*)\): (.*?)$\n(.*?)(?=^## v|\Z)", log, re.M | re.S)
+          if not m:
+              raise SystemExit(f"CHANGELOG.md has no section for {tag}")
+          open("release-notes.md", "w", encoding="utf-8").write(m.group(3).strip() + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tag={tag}\ntitle={tag}: {m.group(2).strip()}\n")
+          EOF
+
+      - name: Publish release (if new)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released. Nothing to do."
+            exit 0
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file release-notes.md --latest
