@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.2 (2026-12-13): Updates work out of the box
+
+- The update source defaults to the official repo (github.com/Paramveersinh-Rathod/BentLee-German), so **Update now** works without any setup
+
 ## v0.3.1 (2026-12-13): Cleaner code
 
 No change to what the app does. The code is reorganised so it stays easy to update:

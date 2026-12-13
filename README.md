@@ -4,7 +4,7 @@ A speaking tutor for natural, everyday German. You talk, it listens, corrects yo
 gently, and answers out loud. Gemini does the thinking; your laptop records,
 stores your progress and speaks.
 
-**Version 0.3.1**. See **[FEATURES.md](FEATURES.md)** for the full feature list.
+**Version 0.3.2**. See **[FEATURES.md](FEATURES.md)** for the full feature list.
 
 ## What it does now
 
@@ -59,8 +59,8 @@ backed up before every update and every database upgrade.
 
 ## Updates
 
-In Settings, enter the GitHub repository (e.g. `yourname/german-voice-tutor`).
-If the repo is private, also add a GitHub token with read access to it.
+Updates come from https://github.com/Paramveersinh-Rathod/BentLee-German (preset in Settings).
+If you ever point it at a private repo, also add a GitHub token with read access to it.
 When a new release exists, a banner appears: **What's new** shows the notes,
 **Update now** backs up your data, installs the new version and restarts.
 

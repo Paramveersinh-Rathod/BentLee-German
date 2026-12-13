@@ -461,6 +461,12 @@ def test_remove_obsolete_files(tmp_path):
     assert sorted(removed) == ["app/gemini.py", "app/static/app.js"] and (tmp_path / "app" / "keep.py").exists()
 
 
+def test_update_repo_defaults_to_official(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    (tmp_path / "settings.json").write_text('{"github_repo": "", "model": "x"}')  # saved by an old version
+    assert config.load_settings()["github_repo"] == "Paramveersinh-Rathod/BentLee-German"
+
+
 def test_check_update():
     info = updater.check("me/repo", http=FakeHTTP("v9.0.0"))
     assert info["update_available"] and info["notes"] == "- New stuff"

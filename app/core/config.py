@@ -30,7 +30,7 @@ DEFAULTS: dict = {
     "tts_engine": "piper",  # "piper" or "browser"
     "voice_de": "de_DE-thorsten-medium",
     "voice_en": "en_US-lessac-medium",
-    "github_repo": "",  # e.g. "owner/german-voice-tutor"
+    "github_repo": "Paramveersinh-Rathod/BentLee-German",  # where updates come from
     "github_token": "",  # only needed for a private repo
 }
 
@@ -57,6 +57,9 @@ def load_settings() -> dict:
             data.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
         except (OSError, json.JSONDecodeError):
             pass
+    # Older versions saved an empty repo; fall back to the official one so updates keep working.
+    if not data.get("github_repo"):
+        data["github_repo"] = DEFAULTS["github_repo"]
     return data
 
 

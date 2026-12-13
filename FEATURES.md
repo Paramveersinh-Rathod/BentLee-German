@@ -4,7 +4,7 @@ Every feature in the app, with a stable ID. To remove or change one, just say
 "remove F11" or "change F21". IDs are never reused, and removed features move
 to the bottom table so the history stays clear.
 
-Current version: **0.3.1**
+Current version: **0.3.2**
 
 ## Conversation
 
@@ -60,7 +60,7 @@ Current version: **0.3.1**
 |---|---|---|---|
 | F29 | Settings: Gemini key, model picker (Load list), token prices | 0.1 | `api/system.py`, `static/js/settings.js` |
 | F30 | Cost meter: session, today, all time | 0.1 | `core/db.py`, `static/js/core.js` |
-| F31 | In-app updates from GitHub Releases ("What's new", one-click update, auto restart) | 0.1 | `system/updater.py`, `static/js/updates.js` |
+| F31 | In-app updates from GitHub Releases ("What's new", one-click update, auto restart); preset to the official repo | 0.1 | `system/updater.py`, `static/js/updates.js` |
 | F32 | Automatic database backups before updates and upgrades (last 10 kept) | 0.1 | `core/db.py` |
 | F33 | Automatic database upgrades that keep your history | 0.1 | `core/migrations.py` |
 | F34 | Server only reachable from this computer (127.0.0.1) | 0.1 | `run.py` |
