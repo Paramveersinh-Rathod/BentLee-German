@@ -105,6 +105,13 @@ def get(scenario_id: str | None) -> dict:
     return BY_ID.get(scenario_id or "free", BY_ID["free"])
 
 
+CARD_KEYS = ("id", "emoji", "title", "level", "goal")
+
+
+def card(scenario: dict) -> dict:
+    """The fields the UI shows for a scenario."""
+    return {k: scenario[k] for k in CARD_KEYS}
+
+
 def public_list() -> list[dict]:
-    keys = ("id", "emoji", "title", "level", "goal")
-    return [{k: s[k] for k in keys} for s in SCENARIOS]
+    return [card(s) for s in SCENARIOS]

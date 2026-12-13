@@ -21,10 +21,18 @@ from pathlib import Path
 
 import httpx
 
-from . import config, db
+from ..core import config, db
 
 # Paths inside APP_DIR that an update must never overwrite or delete.
 PROTECTED = {".git", ".venv", "venv", "__pycache__"}
+# Folders fully owned by the app: files a new release no longer contains are deleted.
+MANAGED_DIRS = ("app", "tests", "evals", "docs")
+# Files removed or moved by past releases (cleaned up on start, e.g. after unzipping over an old copy).
+OBSOLETE_FILES = [
+    # v0.3.1 restructure
+    "app/config.py", "app/db.py", "app/gemini.py", "app/prompts.py", "app/memory.py",
+    "app/scenarios.py", "app/tts.py", "app/updater.py", "app/static/app.js",
+]
 
 
 class UpdateError(RuntimeError):
@@ -132,6 +140,38 @@ def install_zip(data: bytes, target: Path) -> None:
                                 ignore=shutil.ignore_patterns(*PROTECTED))
             else:
                 shutil.copy2(item, dest)
+        _delete_removed(src, target)
+
+
+def _delete_removed(src: Path, target: Path) -> None:
+    """Delete files in managed folders that the new release no longer has."""
+    for folder in MANAGED_DIRS:
+        root = target / folder
+        if not root.is_dir() or not (src / folder).is_dir():
+            continue
+        for path in sorted(root.rglob("*"), reverse=True):
+            rel = path.relative_to(target)
+            if any(part in PROTECTED for part in rel.parts):
+                continue
+            if path.is_file() and not (src / rel).exists():
+                path.unlink()
+            elif path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+
+
+def remove_obsolete_files(target: Path | None = None) -> list[str]:
+    """Remove files that old releases left behind. Safe to call on every start."""
+    target = target or config.APP_DIR
+    removed = []
+    for rel in OBSOLETE_FILES:
+        path = target / rel
+        if path.is_file():
+            try:
+                path.unlink()
+                removed.append(rel)
+            except OSError:
+                pass
+    return removed
 
 
 def _pip_install() -> None:

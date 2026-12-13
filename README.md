@@ -4,7 +4,7 @@ A speaking tutor for natural, everyday German. You talk, it listens, corrects yo
 gently, and answers out loud. Gemini does the thinking; your laptop records,
 stores your progress and speaks.
 
-**Version 0.3.0: Memory**
+**Version 0.3.1**. See **[FEATURES.md](FEATURES.md)** for the full feature list.
 
 ## What it does now
 
@@ -102,16 +102,4 @@ python -m pytest -q      # no API key needed; Gemini is faked
 python run.py            # or: python -m uvicorn app.main:app --reload --port 8765
 ```
 
-| Path | Role |
-|---|---|
-| `app/main.py` | FastAPI routes |
-| `app/gemini.py` | One structured Gemini call per turn |
-| `app/prompts.py` | Teaching rules (the tutor's "personality") |
-| `app/scenarios.py` | Scenario cards: setting, role, goal, useful phrases |
-| `app/memory.py` | Learner profile, mistakes, words, reviews, level checks |
-| `evals/` | 20-sample prompt test set |
-| `app/db.py` | SQLite, migrations, backups |
-| `app/tts.py` | Piper voice download and speech |
-| `app/updater.py` | GitHub Releases update |
-| `app/static/` | Web UI (recording to 16 kHz WAV in the browser) |
-| `run.py` | Launcher that restarts after updates |
+Code layout, principles and the checklist for changes: **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)**.

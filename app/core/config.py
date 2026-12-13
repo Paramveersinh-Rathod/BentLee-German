@@ -10,7 +10,7 @@ import os
 import threading
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent.parent
+APP_DIR = Path(__file__).resolve().parents[2]  # project root (contains VERSION)
 DATA_DIR = Path(os.environ.get("GT_DATA_DIR", Path.home() / ".german-voice-tutor"))
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DB_FILE = DATA_DIR / "tutor.db"

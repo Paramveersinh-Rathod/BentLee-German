@@ -14,25 +14,31 @@ os.environ["GT_DATA_DIR"] = TMP
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import config, db, gemini, main, scenarios, updater  # noqa: E402
+from app import main  # noqa: E402
+from app.ai import gemini, prompts  # noqa: E402
+from app.ai import schemas as S  # noqa: E402
+from app.api import deps  # noqa: E402
+from app.core import config, db, migrations  # noqa: E402
+from app.learning import memory, scenarios  # noqa: E402
+from app.system import updater  # noqa: E402
 
 
 def make_result(**over):
     base = dict(
         transcript="Ich habe gestern in Prag gewesen. How do I say receipt?",
         english_use="asked_how_to_say",
-        corrections=[gemini.Correction(category="tense", original="habe … gewesen", corrected="bin … gewesen",
+        corrections=[S.Correction(category="tense", original="habe … gewesen", corrected="bin … gewesen",
                                        explanation="'sein' takes 'sein' in the perfect tense.")],
         german_reply="Ah, du warst gestern in Prag! Brauchst du eine Quittung?",
-        segments=[gemini.Segment(lang="de", text="Ich habe gestern in Prag gewesen."),
-                  gemini.Segment(lang="en", text="How do I say receipt?")],
-        new_words=[gemini.NewWord(english="receipt", german="die Quittung")],
+        segments=[S.Segment(lang="de", text="Ich habe gestern in Prag gewesen."),
+                  S.Segment(lang="en", text="How do I say receipt?")],
+        new_words=[S.NewWord(english="receipt", german="die Quittung")],
         reply_english="Ah, you were in Prague yesterday! Do you need a receipt?",
         english_help="You can say «die Quittung».",
         goal_status="in_progress",
     )
     base.update(over)
-    return gemini.TurnResult(**base)
+    return S.TurnResult(**base)
 
 
 META = SimpleNamespace(prompt_token_count=1000, candidates_token_count=200, thoughts_token_count=50)
@@ -51,20 +57,20 @@ class FakeModels:
     def generate_content(self, model, contents, config):
         self.calls.append(SimpleNamespace(model=model, contents=contents, config=config, stream=False))
         schema = config.response_schema
-        if schema is gemini.Hint:
-            parsed = gemini.Hint(english="Ask about the price.", german="Was kostet …")
-        elif schema is gemini.SessionReview:
-            parsed = gemini.SessionReview(
+        if schema is S.Hint:
+            parsed = S.Hint(english="Ask about the price.", german="Was kostet …")
+        elif schema is S.SessionReview:
+            parsed = S.SessionReview(
                 summary="Nice session. Watch the perfect tense.", went_well=["Clear greeting"],
-                drills=[gemini.Drill(category="tense", wrong="Ich habe gestern in Prag gewesen",
+                drills=[S.Drill(category="tense", wrong="Ich habe gestern in Prag gewesen",
                                      right="Ich bin gestern in Prag gewesen.", explanation="sein + gewesen")] * 4,
                 interests=["football", "coding"], learner_facts=["studies in Prague"])
-        elif schema is gemini.LevelResult:
-            parsed = gemini.LevelResult(level="A2", confidence="medium", summary="Solid basics.",
+        elif schema is S.LevelResult:
+            parsed = S.LevelResult(level="A2", confidence="medium", summary="Solid basics.",
                                         strengths=["greetings"], to_improve=["past tense"])
-        elif schema is gemini.DrillCheck:
+        elif schema is S.DrillCheck:
             said = contents[0].parts[-1].text
-            parsed = gemini.DrillCheck(heard=said, correct="bin" in said, feedback="Good!" if "bin" in said else "Use 'bin'.")
+            parsed = S.DrillCheck(heard=said, correct="bin" in said, feedback="Good!" if "bin" in said else "Use 'bin'.")
         else:
             parsed = self._result()
         return SimpleNamespace(parsed=parsed, text=parsed.model_dump_json(), usage_metadata=META)
@@ -83,7 +89,7 @@ class FakeModels:
 
 
 fake = FakeModels()
-main.client_factory = lambda key: SimpleNamespace(models=fake)
+deps.client_factory = lambda key: SimpleNamespace(models=fake)
 
 
 @pytest.fixture(scope="module")
@@ -114,12 +120,12 @@ def test_upgrade_from_v01_database(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_FILE", tmp_path / "tutor.db")
     monkeypatch.setattr(config, "BACKUP_DIR", tmp_path / "backups")
     conn = db.connect()
-    conn.executescript(db.MIGRATIONS[0]); conn.execute("PRAGMA user_version = 1")
+    conn.executescript(migrations.MIGRATIONS[0]); conn.execute("PRAGMA user_version = 1")
     conn.execute("INSERT INTO sessions (started_at) VALUES ('2026-12-12T10:00:00+00:00')")
     conn.execute("INSERT INTO turns (session_id, created_at, input_kind, user_text, tutor_text, audio_seconds, data_json)"
                  " VALUES (1, 'x', 'voice', 'Hallo', 'Hallo!', 2.5, '{}')")
     conn.commit()
-    assert db.migrate(conn) == len(db.MIGRATIONS)
+    assert db.migrate(conn) == len(migrations.MIGRATIONS)
     s = db.get_session(conn, 1)
     assert s["scenario_id"] == "free" and s["goal_completed"] == 0 and s["hints_used"] == 0
     assert conn.execute("SELECT audio_seconds FROM turns").fetchone()[0] == 2.5
@@ -128,7 +134,7 @@ def test_upgrade_from_v01_database(tmp_path, monkeypatch):
 
 def test_migrations_idempotent():
     conn = db.connect()
-    assert db.migrate(conn) == db.migrate(conn) == len(db.MIGRATIONS)
+    assert db.migrate(conn) == db.migrate(conn) == len(migrations.MIGRATIONS)
 
 
 # ---- settings & status ---------------------------------------------------
@@ -146,7 +152,9 @@ def test_status_and_static(client):
     assert st["version"] == config.version() and st["configured"]
     assert set(st["tts"]["ready"]) == {"de", "en"}
     assert "German Voice Tutor" in client.get("/").text
-    assert client.get("/static/app.js").status_code == 200
+    r = client.get("/static/js/main.js")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
+    assert client.get("/static/app.js").status_code == 404  # old single file removed
 
 
 def test_models_filter(client):
@@ -268,13 +276,13 @@ def test_extract_field_partial_json():
 
 
 def test_schema_order_reply_before_slow_fields():
-    order = list(gemini.TurnResult.model_fields)
+    order = list(S.TurnResult.model_fields)
     assert order.index("german_reply") < order.index("segments") < order.index("english_help")
 
 
 def test_every_scenario_builds_a_prompt():
     for sc in scenarios.SCENARIOS:
-        assert sc["goal"] in __import__("app.prompts", fromlist=["x"]).system_prompt(sc)
+        assert sc["goal"] in prompts.system_prompt(sc)
 
 
 def test_eval_checker():
@@ -296,7 +304,7 @@ def test_upgrade_from_v02_backfills_memory(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_FILE", tmp_path / "tutor.db")
     monkeypatch.setattr(config, "BACKUP_DIR", tmp_path / "backups")
     conn = db.connect()
-    conn.executescript(db.MIGRATIONS[0]); conn.executescript(db.MIGRATIONS[1]); conn.execute("PRAGMA user_version = 2")
+    conn.executescript(migrations.MIGRATIONS[0]); conn.executescript(migrations.MIGRATIONS[1]); conn.execute("PRAGMA user_version = 2")
     old = json.dumps({"corrections": [{"original": "der Kaffee", "corrected": "einen Kaffee", "explanation": "acc"}],
                       "new_words": [{"english": "receipt", "german": "die Quittung"}]})
     conn.execute("INSERT INTO sessions (started_at, scenario_id) VALUES ('2026-12-12T10:00:00+00:00', 'bakery')")
@@ -304,12 +312,11 @@ def test_upgrade_from_v02_backfills_memory(tmp_path, monkeypatch):
         conn.execute("INSERT INTO turns (session_id, created_at, input_kind, user_text, tutor_text, audio_seconds, data_json)"
                      " VALUES (1, '2026-12-12T10:01:00+00:00', 'voice', 'x', 'y', 1, ?)", (old,))
     conn.commit()
-    assert db.migrate(conn) == len(db.MIGRATIONS)
+    assert db.migrate(conn) == len(migrations.MIGRATIONS)
     assert conn.execute("SELECT COUNT(*) FROM mistakes WHERE category='other'").fetchone()[0] == 2
     w = conn.execute("SELECT german, times_seen FROM vocabulary").fetchall()
     assert [(r[0], r[1]) for r in w] == [("die Quittung", 2)]
     assert db.get_session(conn, 1)["kind"] == "chat"
-    from app import memory
     assert memory.get_profile(conn)["level"] == "" and memory.level_check_due(memory.get_profile(conn))
 
 
@@ -379,7 +386,6 @@ def test_placement_flow(client):
 
 
 def test_level_due_after_three_weeks():
-    from app import memory
     old = {"level": "A2", "level_checked_at": "2026-01-01T00:00:00+00:00", "interests": [], "notes": []}
     assert memory.level_check_due(old)
     assert memory.level_check_due({**old, "level_checked_at": None})
@@ -405,13 +411,13 @@ def _zipball(version: str) -> bytes:
 
 def test_install_zip(tmp_path):
     (tmp_path / "app").mkdir()
-    (tmp_path / "app" / "old.py").write_text("keep")
+    (tmp_path / "app" / "old.py").write_text("removed in release")
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "HEAD").write_text("mine")
     updater.install_zip(_zipball("0.2.0"), tmp_path)
     assert (tmp_path / "VERSION").read_text().strip() == "0.2.0"
     assert (tmp_path / "app" / "new_module.py").exists()
-    assert (tmp_path / "app" / "old.py").read_text() == "keep"
+    assert not (tmp_path / "app" / "old.py").exists()  # removed in the new release
     assert (tmp_path / ".git" / "HEAD").read_text() == "mine"
 
 
@@ -431,6 +437,28 @@ class FakeHTTP:
         return SimpleNamespace(status_code=200, json=lambda: {
             "tag_name": self.tag, "name": self.tag, "body": "- New stuff",
             "zipball_url": "https://example/zip"}, text="")
+
+
+def test_install_zip_deletes_files_removed_from_release(tmp_path):
+    (tmp_path / "app" / "old_pkg").mkdir(parents=True)
+    (tmp_path / "app" / "old_pkg" / "gone.py").write_text("old")
+    (tmp_path / "app" / "__pycache__").mkdir()
+    (tmp_path / "app" / "__pycache__" / "x.pyc").write_text("cache")
+    (tmp_path / "notes.txt").write_text("user file outside managed folders")
+    updater.install_zip(_zipball("0.4.0"), tmp_path)
+    assert not (tmp_path / "app" / "old_pkg").exists()
+    assert (tmp_path / "app" / "new_module.py").exists()
+    assert (tmp_path / "app" / "__pycache__" / "x.pyc").exists()
+    assert (tmp_path / "notes.txt").exists()
+
+
+def test_remove_obsolete_files(tmp_path):
+    (tmp_path / "app" / "static").mkdir(parents=True)
+    (tmp_path / "app" / "gemini.py").write_text("old")
+    (tmp_path / "app" / "static" / "app.js").write_text("old")
+    (tmp_path / "app" / "keep.py").write_text("new")
+    removed = updater.remove_obsolete_files(tmp_path)
+    assert sorted(removed) == ["app/gemini.py", "app/static/app.js"] and (tmp_path / "app" / "keep.py").exists()
 
 
 def test_check_update():

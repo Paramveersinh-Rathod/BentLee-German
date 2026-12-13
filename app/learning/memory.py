@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 
-from . import db
+from ..core import db
 
 LEVEL_CHECK_EVERY_DAYS = 21
 MAX_INTERESTS = 15
@@ -185,6 +185,10 @@ def save_review(conn, session_id: int, review) -> list[dict]:
 def drills_for(conn, session_id: int) -> list[dict]:
     rows = conn.execute("SELECT * FROM drills WHERE session_id = ? ORDER BY id", (session_id,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_drill(conn, drill_id: int):
+    return conn.execute("SELECT * FROM drills WHERE id = ?", (drill_id,)).fetchone()
 
 
 def record_drill_attempt(conn, drill_id: int, passed: bool) -> dict:

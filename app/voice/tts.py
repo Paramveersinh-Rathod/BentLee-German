@@ -7,7 +7,7 @@ import wave
 
 import httpx
 
-from . import config
+from ..core import config
 
 HF_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 VOICES = {

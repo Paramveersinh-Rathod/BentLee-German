@@ -23,12 +23,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from app import config, gemini, scenarios  # noqa: E402
+from app.ai import gemini  # noqa: E402
+from app.ai.schemas import TurnResult  # noqa: E402
+from app.core import config  # noqa: E402
+from app.learning import scenarios  # noqa: E402
 
 ENGLISH_HINTS = re.compile(r"\b(the|and|you|is|are|what|how|please|thanks)\b", re.I)
 
 
-def check(sample: dict, r: gemini.TurnResult) -> list[str]:
+def check(sample: dict, r: TurnResult) -> list[str]:
     e, fails = sample["expect"], []
     if "english_use" in e and r.english_use not in e["english_use"]:
         fails.append(f"english_use={r.english_use}, expected {e['english_use']}")

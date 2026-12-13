@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.1 (2026-12-13): Cleaner code
+
+No change to what the app does. The code is reorganised so it stays easy to update:
+- Backend split into packages by area (`core`, `ai`, `learning`, `voice`, `system`, `api`), with one route file per area
+- Browser code split from one 900-line file into 10 small modules
+- New **FEATURES.md**: every feature with an ID, so features are easy to review or remove
+- New **docs/DEVELOPMENT.md**: layout, principles and a checklist for every change
+- Updates now delete files a new release no longer contains, and old leftover files are cleaned up on start
+- UI files are always revalidated, so the browser never runs old code after an update
+
 ## v0.3.0 (2026-12-12): Memory
 
 - **Level check:** 6 questions that get harder, then an estimated CEFR speaking level with strengths and points to work on. It reminds you every 3 weeks, with no endpoint (A1 to C2)
